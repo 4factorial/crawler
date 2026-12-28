@@ -63,7 +63,7 @@ class Fetcher:
                 except (RuntimeError,subprocess.TimeoutExpired):
                     if attempt==self.retries: raise
                     time.sleep(2**attempt*2); continue
-                if status in (429,500,502,503,504) and attempt<self.retries:
+                if status in (500,502,504) and attempt<self.retries:
                     raw=h.get("retry-after","")
                     if raw.isdigit() and int(raw)>60: raise HTTPError(status)
                     time.sleep(max(2**attempt*2,int(raw) if raw.isdigit() else 0)); continue
@@ -180,17 +180,48 @@ def attachment(a,fetch,store):
         else: result=extract(data,a["filename"])
         store.savefile(url,sha,h,result)
     return {**a,"sha256":sha,"parse_status":result["status"],"extracted":result}
-def ingest(row,fetch,store,stats):
+def list_hash(row):
+    if not row.get("title") or not row.get("published_at"): return None
+    return digest(encode([row.get(k) for k in ("id","title","department","published_at","has_attachment")]).encode())
+def stop_error(e):
+    return isinstance(e,PermissionError) or isinstance(e,HTTPError) and e.status in (403,429,503)
+def cached_detail(old):
+    fields={k:old[k] for k in ("title","published_at","department","content","tables","image_count") if k in old}
+    fields["attachments"]=[{k:a[k] for k in ("filename","source_url")} for a in old.get("attachments",[])]
+    return fields
+def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
     try:
-        _,_,html=fetch.get(row["source_url"])
-        row.update(parse_detail(html,row["source_url"]))
-        row["has_attachment"]=bool(row["attachments"])
+        old=store.get(row["id"])
+        fingerprint=list_hash(row)
+        check=store.detail_check(row["id"]) if hasattr(store,"detail_check") else None
+        retry=store.needs_retry(row["id"]) if hasattr(store,"needs_retry") else False
+        usable=old and old.get("status")!="unavailable" and check and check[3]==PARSER_VERSION and not retry
+        same=usable and fingerprint is not None and check[0]==fingerprint
+        if same and (backfill or (recheck_minutes>0 and check[4]<recheck_minutes)):
+            stats["skipped_known"]=stats.get("skipped_known",0)+1
+            return
+        headers={}
+        if usable and (same or fingerprint is None):
+            if check[1]: headers["If-None-Match"]=check[1]
+            if check[2]: headers["If-Modified-Since"]=check[2]
+        status,h,html=fetch.get(row["source_url"],headers=headers)
+        if status==304:
+            if not headers or not usable: raise ValueError("unexpected detail 304")
+            row.update(cached_detail(old))
+            h={"etag":h.get("etag",check[1]),"last-modified":h.get("last-modified",check[2])}
+            stats["detail_not_modified"]=stats.get("detail_not_modified",0)+1
+        else:
+            row.update(parse_detail(html,row["source_url"]))
+        row["has_attachment"]=bool(row["attachments"]) if status!=304 else old.get("has_attachment",bool(row["attachments"]))
         if not row.get("title") or not row.get("published_at"): raise ValueError("missing notice title or date")
         if PERSONAL_LIST.search(row["title"]):
             # Avoid storing potentially identifying result rosters, even when public.
             row.update(content="",tables=[],attachments=[],status="privacy_review")
-            stats["changed"]+=int(store.save(row))
+            changed=store.save(row); stats["changed"]+=int(changed)
+            key="new" if not old else "updated" if changed else "unchanged"
+            stats[key]=stats.get(key,0)+1
             store.clearfailure(row["id"])
+            if hasattr(store,"record_detail"): store.record_detail(row["id"],fingerprint,h)
             stats["notices"][row["category"]]=stats["notices"].get(row["category"],0)+1
             return
         for i,a in enumerate(row["attachments"]):
@@ -200,23 +231,58 @@ def ingest(row,fetch,store,stats):
             except Exception as e:
                 row["attachments"][i]={**a,"parse_status":"failed","error":type(e).__name__}
                 store.fail(a["source_url"],e); stats["attachment_failures"]+=1
-                if isinstance(e,HTTPError) and e.status in (403,429):raise
+                if stop_error(e):raise
             a=row["attachments"][i]
             status=a["parse_status"]; ext=Path(a["filename"]).suffix.lower()
             stats["attachments"][f"{ext}:{status}"]=stats["attachments"].get(f"{ext}:{status}",0)+1
         row["status"]="review_required" if not row["content"] or row["image_count"] or any(a["parse_status"]!="ok" for a in row["attachments"]) else "ok"
         if row["tables"]:row["table_text"]="\n\n".join(grid_text(t["rows"]) for t in row["tables"])
-        stats["changed"]+=int(store.save(row))
+        changed=store.save(row); stats["changed"]+=int(changed)
+        key="new" if not old else "updated" if changed else "unchanged"
+        stats[key]=stats.get(key,0)+1
         if any(a["parse_status"]=="failed" for a in row["attachments"]):
             store.fail(row["id"],RuntimeError("attachment extraction failed"))
-        else: store.clearfailure(row["id"])
+        else:
+            store.clearfailure(row["id"])
+            if hasattr(store,"record_detail"): store.record_detail(row["id"],fingerprint,h)
         stats["notices"][row["category"]]=stats["notices"].get(row["category"],0)+1
         print(f"{row['id']} | "+", ".join(f"{Path(a['filename']).suffix}:{a['parse_status']}" for a in row["attachments"]),flush=True)
     except Exception as e:
         if isinstance(e,HTTPError) and e.status in (404,410) and hasattr(store,"mark_unavailable"):
             store.mark_unavailable(row["id"])
         store.fail(row["id"],e);stats["notice_failures"]+=1;print(f"{row['id']} FAILED {type(e).__name__}",flush=True)
-        if isinstance(e,HTTPError) and e.status in (403,429):raise
+        if stop_error(e):raise
+def run_backfill(args,fetch,store,stats):
+    # Round-robin by board, at most N list pages per board. A page checkpoint
+    # advances only after all rows have been attempted and writes are durable.
+    if not hasattr(store,"backfill_state"): raise ValueError("backfill requires PostgreSQL")
+    # Retry a bounded number of durable failures before continuing the scan.
+    if hasattr(store,"pending_notices") and any(not store.backfill_state(c)[3] for c in args.board):
+        for token in store.pending_notices(args.retry_limit):
+            cat,seq=token.split(":",1)
+            if cat not in args.board: continue
+            ingest({"id":token,"notice_id":seq,"category":cat,"source_url":canonical(cat,seq),
+                    "title":"","published_at":None,"department":None},fetch,store,stats)
+    for cat in args.board:
+        seen=set()
+        for _ in range(args.batch_pages):
+            page,pass_no,dirty,done=store.backfill_state(cat)
+            if done: break
+            url=board_url(cat,page)
+            rows=list(parse_list(fetch.get(url)[2],url,cat))
+            if not rows:
+                store.finish_backfill_pass(cat,page)
+                break
+            signature=digest(encode([list_hash(r) for r in rows]).encode())
+            if page>1 and store.page_signature(cat,page-1)==signature:
+                raise RuntimeError("pagination repeated; verify last page before continuing")
+            for row in rows:
+                if row["id"] in seen: continue
+                seen.add(row["id"])
+                ingest(row,fetch,store,stats,backfill=True)
+            store.checkpoint_page(cat,page,signature)
+        page,pass_no,dirty,done=store.backfill_state(cat)
+        stats.setdefault("backfill",{})[cat]={"next_page":page,"pass":pass_no,"dirty":dirty,"done":done}
 def run(args):
     fetch=Fetcher(args.delay)
     if args.store == "postgres" or (args.store=="auto" and os.getenv("DATABASE_URL")):
@@ -228,7 +294,9 @@ def run(args):
     stats={"started_at":now(),"notices":{},"attachments":{},"changed":0,"notice_failures":0,"attachment_failures":0}
     seen=set(); exit_code=0
     try:
-        if args.notice:
+        if args.backfill:
+            run_backfill(args,fetch,store,stats)
+        elif args.notice:
             for token in args.notice:
                 cat,seq=token.split(":",1)
                 # Exact notice lookup uses its own header for metadata.
@@ -250,9 +318,14 @@ def run(args):
                         if row["id"] in seen:continue
                         seen.add(row["id"])
                         if args.since and row["published_at"]<args.since:continue
-                        ingest(row,fetch,store,stats);count+=1
+                        ingest(row,fetch,store,stats,recheck_minutes=args.recheck_minutes);count+=1
                         if count>=args.limit:break
                     if count>=args.limit:break
+            if args.audit_limit and hasattr(store,"audit_notices"):
+                for token in store.audit_notices(args.audit_limit,args.audit_minutes,args.board):
+                    if token in seen: continue
+                    cat,seq=token.split(":",1)
+                    ingest({"id":token,"notice_id":seq,"category":cat,"source_url":canonical(cat,seq),"title":"","published_at":None,"department":None},fetch,store,stats)
     except Exception as e:
         print(f"CRAWL STOPPED: {type(e).__name__}",flush=True);stats["fatal_error"]=type(e).__name__;exit_code=1
     finally:
@@ -272,6 +345,11 @@ def main():
     ap.add_argument("--store",choices=["auto","sqlite","postgres"],default="auto")
     ap.add_argument("--no-export",action="store_true",help="Keep data and run report in PostgreSQL only")
     ap.add_argument("--start-page",type=int,default=1)
+    ap.add_argument("--backfill",action="store_true")
+    ap.add_argument("--batch-pages",type=int,default=5)
+    ap.add_argument("--recheck-minutes",type=int,default=0)
+    ap.add_argument("--audit-limit",type=int,default=0)
+    ap.add_argument("--audit-minutes",type=int,default=1440)
     ap.add_argument("--retry-limit",type=int,default=5)
     ap.add_argument("--board",nargs="+",choices=BOARDS,default=list(BOARDS))
     ap.add_argument("--pages",type=int,default=2);ap.add_argument("--limit",type=int,default=10)
@@ -283,6 +361,10 @@ def main():
     ap.add_argument("--report",default=os.getenv("CRAWLER_REPORT","data/report.json"))
     ap.add_argument("--file",type=Path,help="Parse one local attachment without network")
     a=ap.parse_args()
+    if not 1<=a.batch_pages<=20 or a.recheck_minutes<0 or not 0<=a.audit_limit<=20 or a.audit_minutes<60:
+        ap.error("invalid batch/recheck/audit limits")
+    if a.backfill and (a.notice or a.since or a.start_page!=1 or a.delay<5):
+        ap.error("backfill requires full scope, no manual start page, delay >=5 seconds")
     if a.file:
         print(json.dumps(extract(a.file.read_bytes(),a.file.name),ensure_ascii=False,indent=2));return 0
     if a.pages<1 or a.limit<1 or a.start_page<1 or a.retry_limit<0:ap.error("invalid pages, limit, start page or retry limit")

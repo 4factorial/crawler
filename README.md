@@ -98,3 +98,49 @@ PostgreSQL 세션 advisory lock으로 겹치는 크롤러 실행을 방지합니
 
 - [Railway Cron 문서](https://docs.railway.com/cron-jobs)
 - [Railway Config as Code](https://docs.railway.com/config-as-code/reference)
+
+## v3 — 전체 과거 공지 분할 수집 및 신규·수정 감지
+
+**2026-12-28: 운영 최초 공지 20건 수집 성공(v2).** v3는 기존 DB에 테이블을 추가하며 기존 데이터를 삭제하지 않습니다. Railway 스케줄은 서비스 UI에서 관리합니다(코드의 기존 3시간 고정 Cron을 제거해 심사 기간 변경 가능). Docker 기본 실행 명령도 `python crawl_job.py`로 변경했습니다. 운영 DB URL은 비공개 참조를 유지하세요.
+
+### 초기 전체 수집: 동일 crawler 서비스 사용
+
+학교의 이용정책과 허용 요청량을 확인한 뒤, Railway crawler Variables에 다음을 설정합니다. 기존 Cron 작업과 다른 수집 프로세스를 동시에 실행하지 마세요.
+
+```dotenv
+CRAWLER_MODE=backfill
+CRAWLER_BATCH_PAGES=2
+CRAWLER_BACKFILL_DELAY=5
+```
+
+- `CRAWLER_SINCE`는 비워야 합니다. 전체 접근 가능한 공개 일반공지/학사공지 수집 범위입니다.
+- Settings → Start Command: `python crawl_job.py`, Restart Policy: Never, Cron Schedule: `*/30 * * * *` (UTC). 첫 실행 결과의 요청량·시간 확인 후 배치 크기를 2→5로 조절 가능. 자동 스케줄이 과도하거나 학교 서버 정책에 저촉되면 중지합니다.
+- 각 실행은 게시판마다 최대 지정 페이지 수만 처리합니다. 진행은 `crawl.backfill_progress`에 저장되며, 재시작 시 마지막 완료 페이지 다음부터 진행하고 현재 페이지가 중단됐으면 재처리합니다. 같은 공지의 내용 해시와 기본 키로 중복을 방지합니다.
+- 첫 번째 목록 순회 종료 후 두 번째 검증 순회에서 페이지 지문을 대조합니다. 페이지 추가·이동·변경이 감지되면 다시 검증합니다. 이미 성공한 동일 목록 항목은 본문/파일 재수집을 생략합니다. 반복 페이지 또는 파싱 오류가 발생하면 임의로 완주 처리하지 않습니다. 반복 마지막 페이지는 실제 사이트 페이지네이션을 확인하기 전까지 중지 상태로 남습니다.
+- 로그 `backfill.general/academic.next_page, pass, done`을 확인합니다. 양쪽 done=true는 목록 순회 및 안정성 확인이 끝난 뜻이며, 실패 큐·첨부 검수·누락 여부는 별도 확인할 필요가 있습니다. 정책상 접근 불가, 보안 문서, 미지원 첨부는 완전 수집 보장 대상이 아닙니다.
+- 403/429/503이나 robots 거부 시 현재 페이지 체크포인트를 진행시키지 않고 종료합니다. 같은 실패가 계속되면 Cron을 일시 중지하고 학교 요청 허용량과 운영 상황을 확인합니다.
+
+### 초기 수집 종료 후
+
+```dotenv
+CRAWLER_MODE=incremental
+CRAWLER_PAGES=2
+CRAWLER_LIMIT=40
+CRAWLER_DELAY=2
+CRAWLER_RECHECK_MINUTES=0
+CRAWLER_AUDIT_LIMIT=2
+CRAWLER_AUDIT_MINUTES=1440
+```
+
+평상시 Cron은 `0 */3 * * *`, 제출 직전에는 `*/30 * * * *`, 심사 기간에는 학교 허용량 확인 후 `*/10 * * * *`로 변경합니다. 본문만 수정되거나 파일이 교체되는 경우도 포착하도록 기본값 0에서는 최신 공지마다 조건부 HTTP 요청을 보내고, 서버가 검증자를 지원하지 않으면 본문을 다시 요청합니다. 304에서도 첨부파일을 재검증하고 내용 해시가 같은 청크는 벡터를 보존합니다. 목록 지문이 같고 재검사 시간이 지나지 않은 항목을 생략하는 옵션은 개발 기간에만 사용(심사 기간에는 0 권장). 오래된 공지는 매 실행 최대 2건을 순환 점검하므로 과거 모든 수정 즉시 반영을 보장하지는 않습니다.
+
+### 운영 확인 (읽기 전용 SQL)
+
+```sql
+SELECT category,next_page,pass_no,dirty,done,updated_at FROM crawl.backfill_progress WHERE source_id='kau-main';
+SELECT category,status,count(*) FROM crawl.notices WHERE source_id='kau-main' GROUP BY 1,2;
+SELECT count(*) FROM crawl.failures WHERE source_id='kau-main';
+SELECT count(*) FROM crawl.chunks WHERE source_id='kau-main';
+```
+
+수집 단계에서는 임베딩 모델/API를 호출하지 않습니다. 벡터 생성 워커는 AI 팀 연동이 별도로 필요합니다. 실제 데이터·DB 비밀번호·접속 URL을 보고서/GitHub에 추가하지 마세요.

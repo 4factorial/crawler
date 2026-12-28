@@ -7,4 +7,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY crawler.py parsers.py postgres_store.py crawl_job.py ./
 RUN mkdir /app/data && chown crawler:crawler /app/data
 USER crawler
-CMD ["python", "crawler.py"]
+CMD ["python", "crawl_job.py"]
