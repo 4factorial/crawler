@@ -1,0 +1,216 @@
+"""Persistent PostgreSQL + pgvector ingestion and a model-neutral embedding handoff.
+
+The crawler does not call an LLM or embedding API. AI workers read pending
+chunks and write vectors with an optimistic hash check.
+"""
+import hashlib
+import json
+import math
+from datetime import datetime, timezone
+from pathlib import Path
+
+DEFAULT_SOURCE = "kau-main"
+LOCK_KEY = 406621068
+CHUNK_VERSION = "1"
+SCHEMA = r"""
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE SCHEMA IF NOT EXISTS crawl;
+CREATE TABLE IF NOT EXISTS crawl.notices (
+    source_id text NOT NULL, notice_id text NOT NULL, category text NOT NULL,
+    title text NOT NULL, source_url text NOT NULL, published_at text,
+    status text NOT NULL, content_hash text NOT NULL, payload jsonb NOT NULL,
+    collected_at timestamptz NOT NULL, updated_at timestamptz NOT NULL,
+    PRIMARY KEY(source_id, notice_id)
+);
+CREATE INDEX IF NOT EXISTS crawl_notice_date_idx ON crawl.notices(source_id,category,published_at);
+CREATE TABLE IF NOT EXISTS crawl.files (
+    source_id text NOT NULL, url text NOT NULL, sha256 text NOT NULL,
+    etag text, last_modified text, parser_version text NOT NULL, extracted jsonb NOT NULL,
+    PRIMARY KEY(source_id,url)
+);
+CREATE TABLE IF NOT EXISTS crawl.failures (
+    source_id text NOT NULL, key text NOT NULL, error text NOT NULL,
+    last_attempt timestamptz NOT NULL DEFAULT now(), retry_count integer NOT NULL DEFAULT 1,
+    PRIMARY KEY(source_id,key)
+);
+CREATE TABLE IF NOT EXISTS crawl.chunks (
+    source_id text NOT NULL, notice_id text NOT NULL, chunk_id text NOT NULL,
+    origin text NOT NULL, source_url text NOT NULL, locator text NOT NULL,
+    body text NOT NULL, content_hash text NOT NULL,
+    PRIMARY KEY(source_id,notice_id,chunk_id),
+    FOREIGN KEY(source_id,notice_id) REFERENCES crawl.notices(source_id,notice_id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS crawl.embeddings (
+    source_id text NOT NULL, notice_id text NOT NULL, chunk_id text NOT NULL,
+    model text NOT NULL, dimension integer NOT NULL, content_hash text NOT NULL,
+    embedding vector NOT NULL, updated_at timestamptz NOT NULL DEFAULT now(),
+    CHECK (dimension > 0 AND vector_dims(embedding) = dimension),
+    PRIMARY KEY(source_id,notice_id,chunk_id,model,dimension),
+    FOREIGN KEY(source_id,notice_id,chunk_id) REFERENCES crawl.chunks(source_id,notice_id,chunk_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS crawl_embedding_model_idx ON crawl.embeddings(model,dimension);
+CREATE TABLE IF NOT EXISTS crawl.runs (
+    run_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, source_id text NOT NULL,
+    started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
+    status text NOT NULL DEFAULT 'running', stats jsonb
+);
+"""
+
+def stable_hash(value):
+    return hashlib.sha256(json.dumps(value,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+def split_text(text, size=850, overlap=100):
+    if not 0 <= overlap < size:
+        raise ValueError("invalid chunk size/overlap")
+    text=(text or "").strip()
+    if not text:
+        return
+    for start in range(0,len(text),size-overlap):
+        yield text[start:start+size]
+        if start+size>=len(text):
+            break
+
+def make_chunks(row):
+    """Only known-clean extraction status is indexed; other notices stay reviewable."""
+    if row.get("status") != "ok":
+        return []
+    chunks=[]
+    def add(origin, url, locator, text):
+        for i,body in enumerate(split_text(text)):
+            identity=stable_hash([origin,url,locator,i])[:32]
+            # Include title context in the stored text for retrieval.
+            content=f"{row.get('title','')}\n{body}".strip()
+            chunks.append((identity,origin,url,locator,content,stable_hash([CHUNK_VERSION,content])))
+    add("notice",row["source_url"],"body",row.get("content",""))
+    for a in row.get("attachments",[]):
+        if a.get("parse_status")!="ok": continue
+        for i,u in enumerate(a.get("extracted",{}).get("units",[])):
+            locator=str(u.get("page",u.get("section",i+1)))
+            text=u.get("text","")
+            if a.get("extracted",{}).get("format") in ("pdf","hwp"):
+                tables=["\n".join(" | ".join(map(str,r)) for r in t.get("rows",[])) for t in u.get("tables",[])]
+                text+="\n"+"\n".join(tables)
+            add("attachment",a["source_url"],locator,text)
+    return list({c[0]:c for c in chunks}.values())
+
+def vector_literal(values):
+    v=[float(x) for x in values]
+    if not v or len(v)>16000 or not all(math.isfinite(x) for x in v) or not any(v):
+        raise ValueError("expected finite nonzero vector")
+    return "["+",".join(map(str,v))+"]"
+
+class PostgresStore:
+    def __init__(self, dsn, source_id=DEFAULT_SOURCE, *, lock=True):
+        import psycopg
+        from psycopg.types.json import Jsonb
+        self.json=Jsonb
+        self.source_id=source_id
+        self.db=psycopg.connect(dsn,autocommit=True,connect_timeout=15)
+        try:
+            if lock and not self.db.execute("SELECT pg_try_advisory_lock(%s)",(LOCK_KEY,)).fetchone()[0]:
+                raise RuntimeError("another crawler holds the database lock")
+            with self.db.transaction():
+                for sql in SCHEMA.split(";"):
+                    if sql.strip(): self.db.execute(sql)
+        except BaseException:
+            self.db.close()
+            raise
+    def get(self,id):
+        r=self.db.execute("SELECT payload FROM crawl.notices WHERE source_id=%s AND notice_id=%s",(self.source_id,id)).fetchone()
+        return r[0] if r else None
+    def file(self,url):
+        r=self.db.execute("SELECT sha256,etag,last_modified,parser_version,extracted FROM crawl.files WHERE source_id=%s AND url=%s",(self.source_id,url)).fetchone()
+        return (*r[:4],json.dumps(r[4],ensure_ascii=False)) if r else None
+    def savefile(self,url,sha,h,result):
+        self.db.execute("""INSERT INTO crawl.files VALUES(%s,%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(source_id,url) DO UPDATE SET sha256=excluded.sha256,etag=excluded.etag,
+        last_modified=excluded.last_modified,parser_version=excluded.parser_version,extracted=excluded.extracted""",
+        (self.source_id,url,sha,h.get("etag"),h.get("last-modified"),self.parser_version,self.json(result)))
+    @property
+    def parser_version(self):
+        from parsers import PARSER_VERSION
+        return PARSER_VERSION
+    def fail(self,k,e):
+        # Keep error category, not raw URLs, extracted text or DB credentials.
+        self.db.execute("""INSERT INTO crawl.failures(source_id,key,error) VALUES(%s,%s,%s)
+        ON CONFLICT(source_id,key) DO UPDATE SET error=excluded.error,last_attempt=now(),
+        retry_count=crawl.failures.retry_count+1""",(self.source_id,k,type(e).__name__))
+    def clearfailure(self,k):
+        self.db.execute("DELETE FROM crawl.failures WHERE source_id=%s AND key=%s",(self.source_id,k))
+    def pending_notices(self,limit):
+        return [r[0] for r in self.db.execute("""SELECT key FROM crawl.failures
+        WHERE source_id=%s AND key ~ '^(general|academic):[0-9]+$'
+        ORDER BY last_attempt LIMIT %s""",(self.source_id,limit))]
+    def save(self,row):
+        row["source_id"]=self.source_id
+        # Avoid storing stale table_text from a prior version.
+        fields={k:v for k,v in row.items() if k not in ("collected_at","updated_at","content_hash")}
+        row["content_hash"]=stable_hash(fields)
+        row["collected_at"]=datetime.now(timezone.utc).isoformat()
+        with self.db.transaction():
+            old=self.get(row["id"])
+            changed=not old or old["content_hash"]!=row["content_hash"]
+            row["updated_at"]=row["collected_at"] if changed else old["updated_at"]
+            self.db.execute("""INSERT INTO crawl.notices VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+            ON CONFLICT(source_id,notice_id) DO UPDATE SET category=excluded.category,title=excluded.title,
+            source_url=excluded.source_url,published_at=excluded.published_at,status=excluded.status,
+            content_hash=excluded.content_hash,payload=excluded.payload,collected_at=excluded.collected_at,
+            updated_at=excluded.updated_at""",(self.source_id,row["id"],row["category"],row["title"],
+            row["source_url"],row.get("published_at"),row["status"],row["content_hash"],self.json(row),
+            row["collected_at"],row["updated_at"]))
+            chunks=make_chunks(row)
+            ids=[c[0] for c in chunks]
+            self.db.execute("DELETE FROM crawl.chunks WHERE source_id=%s AND notice_id=%s AND NOT(chunk_id=ANY(%s::text[]))",(self.source_id,row["id"],ids))
+            for c in chunks:
+                self.db.execute("""INSERT INTO crawl.chunks VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT(source_id,notice_id,chunk_id) DO UPDATE SET origin=excluded.origin,
+                source_url=excluded.source_url,locator=excluded.locator,body=excluded.body,
+                content_hash=excluded.content_hash WHERE crawl.chunks.content_hash<>excluded.content_hash""",
+                (self.source_id,row["id"],*c))
+            self.db.execute("""DELETE FROM crawl.embeddings e USING crawl.chunks c
+            WHERE e.source_id=c.source_id AND e.notice_id=c.notice_id AND e.chunk_id=c.chunk_id
+            AND e.content_hash<>c.content_hash AND c.source_id=%s AND c.notice_id=%s""",(self.source_id,row["id"]))
+        return changed
+    def mark_unavailable(self,id):
+        old=self.get(id)
+        if old:
+            old.update(status="unavailable",content="",tables=[],attachments=[])
+            old.pop("table_text",None)
+            self.save(old)
+    def export(self,out):
+        out.parent.mkdir(parents=True,exist_ok=True)
+        temp=out.with_suffix(out.suffix+".tmp")
+        with temp.open("w",encoding="utf-8") as f, self.db.cursor() as cur:
+            cur.execute("SELECT payload FROM crawl.notices ORDER BY source_id,notice_id")
+            for (payload,) in cur: f.write(json.dumps(payload,ensure_ascii=False)+"\n")
+        temp.replace(out)
+    def start_run(self):
+        self.db.execute("UPDATE crawl.runs SET status='interrupted',finished_at=now() WHERE source_id=%s AND status='running'",(self.source_id,))
+        return self.db.execute("INSERT INTO crawl.runs(source_id) VALUES(%s) RETURNING run_id",(self.source_id,)).fetchone()[0]
+    def finish_run(self,run_id,stats,ok):
+        self.db.execute("UPDATE crawl.runs SET finished_at=now(),status=%s,stats=%s WHERE run_id=%s",("ok" if ok else "failed",self.json(stats),run_id))
+    def pending_chunks(self,model,dimension,limit=100):
+        return self.db.execute("""SELECT c.source_id,c.notice_id,c.chunk_id,c.content_hash,c.body
+        FROM crawl.chunks c LEFT JOIN crawl.embeddings e ON (e.source_id,e.notice_id,e.chunk_id,e.model,e.dimension)
+        =(c.source_id,c.notice_id,c.chunk_id,%s,%s) AND e.content_hash=c.content_hash
+        WHERE e.chunk_id IS NULL ORDER BY c.source_id,c.notice_id,c.chunk_id LIMIT %s""",(model,dimension,limit)).fetchall()
+    def put_embedding(self,source_id,notice_id,chunk_id,content_hash,model,values):
+        values=list(values); literal=vector_literal(values)
+        # Lock the chunk so a concurrent crawler cannot replace it during this write.
+        with self.db.transaction():
+            row=self.db.execute("""SELECT content_hash FROM crawl.chunks WHERE source_id=%s AND notice_id=%s AND chunk_id=%s FOR UPDATE""",(source_id,notice_id,chunk_id)).fetchone()
+            if not row or row[0]!=content_hash: return False
+            self.db.execute("""INSERT INTO crawl.embeddings(source_id,notice_id,chunk_id,model,dimension,content_hash,embedding)
+            VALUES(%s,%s,%s,%s,%s,%s,%s::vector)
+            ON CONFLICT(source_id,notice_id,chunk_id,model,dimension) DO UPDATE SET
+            content_hash=excluded.content_hash,embedding=excluded.embedding,updated_at=now()""",
+            (source_id,notice_id,chunk_id,model,len(values),content_hash,literal))
+        return True
+    def search(self,model,values,limit=10):
+        values=list(values); literal=vector_literal(values)
+        return self.db.execute("""SELECT c.source_id,c.notice_id,c.source_url,c.locator,c.body,
+        1-(e.embedding <=> %s::vector) AS similarity
+        FROM crawl.embeddings e JOIN crawl.chunks c USING(source_id,notice_id,chunk_id)
+        WHERE e.model=%s AND e.dimension=%s AND e.content_hash=c.content_hash
+        ORDER BY e.embedding <=> %s::vector LIMIT %s""",(literal,model,len(values),literal,limit)).fetchall()
+    def close(self): self.db.close()

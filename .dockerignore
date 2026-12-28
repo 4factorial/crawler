@@ -1,0 +1,8 @@
+.venv
+.git
+__pycache__
+data
+*-live.html
+.env
+*.sqlite3*
+*.jsonl

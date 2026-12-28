@@ -1,0 +1,86 @@
+"""Synthetic data only; DB integration runs against an explicitly provided test DB."""
+import os
+import unittest
+import uuid
+from postgres_store import make_chunks, split_text, vector_literal, PostgresStore
+from crawl_job import job_args
+
+def fixture():
+    return {"id":"general:1","category":"general","title":"가상 공지",
+            "source_url":"https://www.kau.ac.kr/example", "published_at":"2099-01-01",
+            "content":"가상 신청기간 안내", "status":"ok","attachments":[
+            {"parse_status":"ok","source_url":"https://www.kau.ac.kr/example.pdf",
+             "extracted":{"format":"pdf","units":[{"page":1,"text":"가상의 첨부 내용","tables":[{"rows":[["항목","값"]]}]}]}}]}
+
+class PureTests(unittest.TestCase):
+    def test_chunks_deterministic(self):
+        row=fixture()
+        a=make_chunks(row)
+        self.assertEqual(a,make_chunks(row))
+        self.assertEqual(len(a),2)
+        self.assertIn("항목 | 값",a[1][4])
+        self.assertEqual(a[1][3],"1")
+        row["content"]="변경된 가상 공지"
+        b=make_chunks(row)
+        self.assertEqual(a[0][0],b[0][0])
+        self.assertNotEqual(a[0][5],b[0][5])
+        self.assertEqual(a[1],b[1])
+    def test_review_is_not_searchable(self):
+        row=fixture()
+        for status in ("review_required","privacy_review","failed"):
+            row["status"]=status
+            self.assertEqual(make_chunks(row),[])
+    def test_split(self):
+        self.assertEqual(list(split_text("123456789",5,2)),["12345","45678","789"])
+        self.assertEqual(list(split_text("  ")),[])
+    def test_vector_validation(self):
+        self.assertEqual(vector_literal([1,2]),"[1.0,2.0]")
+        for v in ([],[0,0],[float("nan")],[float("inf")]):
+            with self.assertRaises(ValueError):vector_literal(v)
+    def test_job(self):
+        with self.assertRaises(ValueError):job_args({})
+        args=job_args({"DATABASE_URL":"placeholder","CRAWLER_PAGES":"3","CRAWLER_SINCE":"2099-01-01"})
+        self.assertIn("--no-export",args)
+        self.assertIn("postgres",args)
+        self.assertIn("3",args)
+        self.assertNotIn("placeholder",args)
+
+@unittest.skipUnless(os.getenv("TEST_DATABASE_URL"),"isolated pgvector test database not configured")
+class DatabaseTests(unittest.TestCase):
+    def setUp(self):
+        # Separate unique namespace; never use DATABASE_URL in tests.
+        self.source="test-"+uuid.uuid4().hex
+        self.db=PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
+    def tearDown(self):
+        for table in ("notices","files","failures","runs"):
+            self.db.db.execute(f"DELETE FROM crawl.{table} WHERE source_id=%s",(self.source,))
+        self.db.close()
+    def test_store_embedding_and_invalidation(self):
+        row=fixture()
+        self.assertTrue(self.db.save(row))
+        updated=row["updated_at"]
+        self.assertFalse(self.db.save(row))
+        self.assertEqual(updated,row["updated_at"])
+        chunks=[c for c in self.db.pending_chunks("test-model",3) if c[0]==self.source]
+        self.assertEqual(len(chunks),2)
+        for source,nid,cid,h,_ in chunks:
+            self.assertTrue(self.db.put_embedding(source,nid,cid,h,"test-model",[1,0,0]))
+        self.assertEqual(len([r for r in self.db.search("test-model",[1,0,0]) if r[0]==self.source]),2)
+        self.assertFalse(self.db.put_embedding(*chunks[0][:3],"wrong","test-model",[1,0,0]))
+        row["content"]="변경된 가상 공지"
+        self.assertTrue(self.db.save(row))
+        self.assertEqual(len([c for c in self.db.pending_chunks("test-model",3) if c[0]==self.source]),1)
+        row["status"]="privacy_review"
+        self.db.save(row)
+        self.assertEqual([r for r in self.db.search("test-model",[1,0,0]) if r[0]==self.source],[])
+    def test_lock_and_run(self):
+        with self.assertRaises(RuntimeError):PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
+        rid=self.db.start_run()
+        self.db.finish_run(rid,{"requests":0},True)
+        self.assertEqual(self.db.db.execute("SELECT status FROM crawl.runs WHERE run_id=%s",(rid,)).fetchone()[0],"ok")
+        self.db.fail("general:1",RuntimeError("synthetic"))
+        self.assertEqual(self.db.pending_notices(5),["general:1"])
+        self.db.clearfailure("general:1")
+        self.assertEqual(self.db.pending_notices(5),[])
+
+if __name__=="__main__":unittest.main()
