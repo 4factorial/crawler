@@ -3,7 +3,6 @@
   "build": { "builder": "DOCKERFILE" },
   "deploy": {
     "startCommand": "python crawl_job.py",
-    "cronSchedule": "0 */3 * * *",
     "restartPolicyType": "NEVER"
   }
 }

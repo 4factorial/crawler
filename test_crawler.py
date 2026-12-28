@@ -1,7 +1,7 @@
 import io,json,tempfile,unittest,zipfile
 from pathlib import Path
-from unittest.mock import Mock
-from crawler import parse_list,parse_detail,Store,attachment,valid_url,canonical,Fetcher,HTTPError
+from unittest.mock import Mock, patch
+from crawler import parse_list,parse_detail,Store,attachment,valid_url,canonical,Fetcher,HTTPError,ingest,list_hash,run_backfill
 from parsers import extract,safe_text,records,paragraph_text,MAX_BYTES,hwp_tables
 import struct
 LIST = '''<div id="sub_article"><table class="table_board"><tbody>
@@ -74,6 +74,54 @@ class Tests(unittest.TestCase):
                 dst.writestr("version.txt","changed")
             f.get.return_value=(200,{},buf.getvalue());second=attachment(a,f,s)
             self.assertNotEqual(first["sha256"],second["sha256"]);s.close()
+    def test_incremental_metadata_and_conditional_detail(self):
+        row=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))[0]
+        detail=DETAIL.replace("안내.hwp","안내.xlsx")
+        with tempfile.TemporaryDirectory() as td:
+            store=Store(Path(td)/"state.db")
+            store.detail_check=Mock(return_value=None)
+            store.needs_retry=Mock(return_value=False)
+            store.record_detail=Mock()
+            fetch=Mock(return_value=None); fetch.get.return_value=(200,{"etag":"v1"},detail)
+            def stats():return {"notices":{},"attachments":{},"changed":0,"notice_failures":0,"attachment_failures":0}
+            a=stats();ingest(dict(row),fetch,store,a)
+            self.assertEqual(a["new"],1)
+            store.detail_check.return_value=(list_hash(row),"v1",None,__import__("parsers").PARSER_VERSION,1)
+            b=stats();fetch.get.return_value=(304,{},b"")
+            ingest(dict(row),fetch,store,b)
+            self.assertEqual(b["unchanged"],1)
+            self.assertEqual(fetch.get.call_args.kwargs["headers"],{"If-None-Match":"v1"})
+            fetch.reset_mock();c=stats();ingest(dict(row),fetch,store,c,recheck_minutes=30)
+            self.assertEqual(c["skipped_known"],1);fetch.get.assert_not_called()
+            row2=dict(row,title="수정 공지")
+            fetch.get.return_value=(200,{"etag":"v2"},detail.replace("신청 안내","변경 내용"))
+            d=stats();ingest(row2,fetch,store,d,recheck_minutes=30)
+            self.assertEqual(d["updated"],1)
+            self.assertEqual(fetch.get.call_args.kwargs["headers"],{})
+            store.close()
+    def test_backfill_checkpoint_not_advanced_on_block(self):
+        args=Mock(board=["general"],batch_pages=1,retry_limit=5)
+        store=Mock();store.backfill_state.return_value=(1,1,False,False);store.pending_notices.return_value=[]
+        fetch=Mock();fetch.get.return_value=(200,{},LIST)
+        with patch("crawler.ingest",side_effect=HTTPError(429)):
+            with self.assertRaises(HTTPError):run_backfill(args,fetch,store,{})
+        store.checkpoint_page.assert_not_called()
+        with patch("crawler.ingest"):
+            run_backfill(args,fetch,store,{})
+        store.checkpoint_page.assert_called_once()
+    def test_backfill_repeat_page_guard(self):
+        args=Mock(board=["general"],batch_pages=1,retry_limit=5)
+        store=Mock();store.backfill_state.return_value=(2,1,False,False);store.pending_notices.return_value=[]
+        fetch=Mock();fetch.get.return_value=(200,{},LIST)
+        from crawler import digest,encode
+        rows=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))
+        store.page_signature.return_value=digest(encode([list_hash(r) for r in rows]).encode())
+        with self.assertRaises(RuntimeError):run_backfill(args,fetch,store,{})
+        store.checkpoint_page.assert_not_called()
+    def test_429_not_retried(self):
+        f=Fetcher();f._one=Mock(return_value=(429,{},b""))
+        with self.assertRaises(HTTPError):f.get("https://www.kau.ac.kr/",check_robots=False)
+        self.assertEqual(f._one.call_count,1)
     def test_allowed_hosts(self):
         for url in ["http://www.kau.ac.kr", "https://kau.ac.kr.evil.com","https://user@kau.ac.kr","https://kau.ac.kr:444/"]:
             with self.subTest(url=url),self.assertRaises(ValueError):valid_url(url)

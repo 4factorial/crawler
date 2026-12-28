@@ -49,6 +49,24 @@ CREATE TABLE IF NOT EXISTS crawl.embeddings (
     FOREIGN KEY(source_id,notice_id,chunk_id) REFERENCES crawl.chunks(source_id,notice_id,chunk_id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS crawl_embedding_model_idx ON crawl.embeddings(model,dimension);
+CREATE TABLE IF NOT EXISTS crawl.detail_checks (
+    source_id text NOT NULL, notice_id text NOT NULL, list_hash text,
+    etag text, last_modified text, parser_version text NOT NULL,
+    checked_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(source_id,notice_id)
+);
+CREATE TABLE IF NOT EXISTS crawl.backfill_progress (
+    source_id text NOT NULL, category text NOT NULL,
+    next_page integer NOT NULL DEFAULT 1, pass_no integer NOT NULL DEFAULT 1,
+    dirty boolean NOT NULL DEFAULT false, done boolean NOT NULL DEFAULT false,
+    updated_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY(source_id,category)
+);
+CREATE TABLE IF NOT EXISTS crawl.backfill_pages (
+    source_id text NOT NULL, category text NOT NULL, page integer NOT NULL,
+    signature text NOT NULL,
+    PRIMARY KEY(source_id,category,page)
+);
 CREATE TABLE IF NOT EXISTS crawl.runs (
     run_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, source_id text NOT NULL,
     started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
@@ -141,6 +159,61 @@ class PostgresStore:
         return [r[0] for r in self.db.execute("""SELECT key FROM crawl.failures
         WHERE source_id=%s AND key ~ '^(general|academic):[0-9]+$'
         ORDER BY last_attempt LIMIT %s""",(self.source_id,limit))]
+    def detail_check(self,id):
+        return self.db.execute("""SELECT list_hash,etag,last_modified,parser_version,
+        EXTRACT(EPOCH FROM (now()-checked_at))/60 FROM crawl.detail_checks
+        WHERE source_id=%s AND notice_id=%s""",(self.source_id,id)).fetchone()
+    def record_detail(self,id,list_hash,headers):
+        self.db.execute("""INSERT INTO crawl.detail_checks
+        (source_id,notice_id,list_hash,etag,last_modified,parser_version)
+        VALUES(%s,%s,%s,%s,%s,%s)
+        ON CONFLICT(source_id,notice_id) DO UPDATE SET
+        list_hash=COALESCE(excluded.list_hash,crawl.detail_checks.list_hash),
+        etag=excluded.etag,last_modified=excluded.last_modified,
+        parser_version=excluded.parser_version,checked_at=now()""",
+        (self.source_id,id,list_hash,headers.get("etag"),headers.get("last-modified"),self.parser_version))
+    def needs_retry(self,id):
+        return bool(self.db.execute("SELECT 1 FROM crawl.failures WHERE source_id=%s AND key=%s",(self.source_id,id)).fetchone())
+    def audit_notices(self,limit,minutes,boards):
+        return [r[0] for r in self.db.execute("""SELECT n.notice_id FROM crawl.notices n
+        LEFT JOIN crawl.detail_checks c USING(source_id,notice_id)
+        WHERE n.source_id=%s AND n.category=ANY(%s::text[])
+        AND COALESCE(c.checked_at,n.collected_at)<now()-(%s * interval '1 minute')
+        ORDER BY COALESCE(c.checked_at,n.collected_at),n.notice_id LIMIT %s""",
+        (self.source_id,list(boards),minutes,limit))]
+    def backfill_state(self,category):
+        self.db.execute("""INSERT INTO crawl.backfill_progress(source_id,category)
+        VALUES(%s,%s) ON CONFLICT DO NOTHING""",(self.source_id,category))
+        return self.db.execute("""SELECT next_page,pass_no,dirty,done FROM crawl.backfill_progress
+        WHERE source_id=%s AND category=%s""",(self.source_id,category)).fetchone()
+    def page_signature(self,category,page):
+        r=self.db.execute("""SELECT signature FROM crawl.backfill_pages
+        WHERE source_id=%s AND category=%s AND page=%s""",(self.source_id,category,page)).fetchone()
+        return r[0] if r else None
+    def checkpoint_page(self,category,page,signature):
+        with self.db.transaction():
+            next_page,pass_no,dirty,done=self.backfill_state(category)
+            if done or next_page!=page: raise RuntimeError("backfill checkpoint mismatch")
+            old=self.page_signature(category,page)
+            dirty=dirty or (pass_no>1 and old!=signature)
+            self.db.execute("""INSERT INTO crawl.backfill_pages VALUES(%s,%s,%s,%s)
+            ON CONFLICT(source_id,category,page) DO UPDATE SET signature=excluded.signature""",
+            (self.source_id,category,page,signature))
+            self.db.execute("""UPDATE crawl.backfill_progress SET next_page=%s,dirty=%s,updated_at=now()
+            WHERE source_id=%s AND category=%s""",(page+1,dirty,self.source_id,category))
+    def finish_backfill_pass(self,category,page):
+        with self.db.transaction():
+            next_page,pass_no,dirty,done=self.backfill_state(category)
+            if done or next_page!=page: raise RuntimeError("backfill checkpoint mismatch")
+            extra=self.db.execute("""SELECT 1 FROM crawl.backfill_pages WHERE source_id=%s
+            AND category=%s AND page>=%s LIMIT 1""",(self.source_id,category,page)).fetchone()
+            complete=pass_no>1 and not dirty and not extra
+            self.db.execute("DELETE FROM crawl.backfill_pages WHERE source_id=%s AND category=%s AND page>=%s",
+            (self.source_id,category,page))
+            self.db.execute("""UPDATE crawl.backfill_progress SET next_page=%s,pass_no=%s,dirty=false,
+            done=%s,updated_at=now() WHERE source_id=%s AND category=%s""",
+            (page if complete else 1,pass_no if complete else pass_no+1,complete,self.source_id,category))
+            return complete
     def save(self,row):
         row["source_id"]=self.source_id
         # Avoid storing stale table_text from a prior version.

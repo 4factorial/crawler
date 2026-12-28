@@ -37,6 +37,13 @@ class PureTests(unittest.TestCase):
         self.assertEqual(vector_literal([1,2]),"[1.0,2.0]")
         for v in ([],[0,0],[float("nan")],[float("inf")]):
             with self.assertRaises(ValueError):vector_literal(v)
+    def test_backfill_job(self):
+        args=job_args({"DATABASE_URL":"placeholder","CRAWLER_MODE":"backfill","CRAWLER_BATCH_PAGES":"3"})
+        self.assertIn("--backfill",args)
+        self.assertEqual(args[args.index("--delay")+1],"5")
+        self.assertEqual(args[args.index("--batch-pages")+1],"3")
+        with self.assertRaises(ValueError):job_args({"DATABASE_URL":"x","CRAWLER_MODE":"unknown"})
+        with self.assertRaises(ValueError):job_args({"DATABASE_URL":"x","CRAWLER_MODE":"backfill","CRAWLER_SINCE":"2020-01-01"})
     def test_job(self):
         with self.assertRaises(ValueError):job_args({})
         args=job_args({"DATABASE_URL":"placeholder","CRAWLER_PAGES":"3","CRAWLER_SINCE":"2099-01-01"})
@@ -52,7 +59,7 @@ class DatabaseTests(unittest.TestCase):
         self.source="test-"+uuid.uuid4().hex
         self.db=PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
     def tearDown(self):
-        for table in ("notices","files","failures","runs"):
+        for table in ("notices","files","failures","runs","detail_checks","backfill_progress","backfill_pages"):
             self.db.db.execute(f"DELETE FROM crawl.{table} WHERE source_id=%s",(self.source,))
         self.db.close()
     def test_store_embedding_and_invalidation(self):
@@ -73,6 +80,30 @@ class DatabaseTests(unittest.TestCase):
         row["status"]="privacy_review"
         self.db.save(row)
         self.assertEqual([r for r in self.db.search("test-model",[1,0,0]) if r[0]==self.source],[])
+    def test_backfill_resume_and_stable_second_pass(self):
+        self.assertEqual(self.db.backfill_state("general"),(1,1,False,False))
+        self.db.checkpoint_page("general",1,"hash1")
+        self.db.close()
+        self.db=PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
+        self.assertEqual(self.db.backfill_state("general"),(2,1,False,False))
+        self.assertFalse(self.db.finish_backfill_pass("general",2))
+        self.db.checkpoint_page("general",1,"shifted")
+        self.assertFalse(self.db.finish_backfill_pass("general",2))
+        self.assertEqual(self.db.backfill_state("general"),(1,3,False,False))
+        self.db.checkpoint_page("general",1,"shifted")
+        self.assertTrue(self.db.finish_backfill_pass("general",2))
+        self.assertTrue(self.db.backfill_state("general")[3])
+        self.assertEqual(self.db.backfill_state("academic"),(1,1,False,False))
+    def test_detail_check_and_audit(self):
+        row=fixture()
+        self.db.save(row)
+        self.db.record_detail(row["id"],"list-v1",{"etag":"etag-v1"})
+        self.assertEqual(self.db.detail_check(row["id"])[:3],("list-v1","etag-v1",None))
+        self.db.record_detail(row["id"],None,{"etag":"etag-v2"})
+        self.assertEqual(self.db.detail_check(row["id"])[:3],("list-v1","etag-v2",None))
+        self.db.db.execute("UPDATE crawl.detail_checks SET checked_at=now()-interval '2 days' WHERE source_id=%s",(self.source,))
+        self.assertEqual(self.db.audit_notices(2,1440,["general"]),[row["id"]])
+        self.assertEqual(self.db.audit_notices(2,1440,["academic"]),[])
     def test_lock_and_run(self):
         with self.assertRaises(RuntimeError):PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
         rid=self.db.start_run()
