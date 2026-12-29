@@ -39,6 +39,101 @@ class Tests(unittest.TestCase):
         self.assertIn("신청서 제출",x["text"])
         self.assertEqual(x["units"][0]["tables"][0]["cells"][1]["col"],1)
         self.assertEqual(x["status"],"ok")
+    def test_xlsx_sheet_and_privacy(self):
+        from openpyxl import Workbook
+        def make(rows):
+            wb=Workbook()
+            for row in rows: wb.active.append(row)
+            buf=io.BytesIO(); wb.save(buf); wb.close()
+            return buf.getvalue()
+        good=extract(make([["기간","일정"],["신청","2099-01-01"]]),"example.xlsx")
+        self.assertEqual(good["status"],"review_required")
+        self.assertIn("신청",good["text"])
+        private=extract(make([["학번","성명"],["999999","가상값"]]),"example.xlsx")
+        self.assertEqual(private["status"],"privacy_review")
+        self.assertFalse(private["text"])
+        self.assertFalse(private["units"])
+    def test_standalone_filename_privacy_preflight(self):
+        fetch=Mock();store=Mock()
+        result=attachment({"filename":"학번.xlsx","source_url":"https://www.kau.ac.kr/sheet.xlsx"},fetch,store)
+        self.assertEqual(result["parse_status"],"privacy_review")
+        fetch.get.assert_not_called()
+        store.savefile.assert_not_called()
+        self.assertEqual(extract(b"synthetic","학번.xlsx")["status"],"privacy_review")
+    def test_backfill_preserves_recovered_and_failed_attachments_on_200(self):
+        row=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))[0]
+        detail=DETAIL.replace("example.hwp","example.xlsx").replace("안내.hwp","안내.xlsx")
+        def stats(): return {"notices":{},"attachments":{},"changed":0,"notice_failures":0,"attachment_failures":0}
+        with tempfile.TemporaryDirectory() as td:
+            store=Store(Path(td)/"state.db");fetch=Mock()
+            fetch.get.return_value=(200,{},detail)
+            ingest(dict(row),fetch,store,stats(),backfill=True)
+            for status in ("review_required","failed","privacy_review"):
+                old=store.get(row["id"])
+                old["attachments"][0].update(parse_status=status,attachment_revision="2")
+                if status=="review_required": old["attachments"][0]["extracted"]={"text":"synthetic"}
+                prior=dict(old["attachments"][0]); store.save(old)
+                fetch.reset_mock(); ingest(dict(row),fetch,store,stats(),backfill=True)
+                self.assertEqual(store.get(row["id"])["attachments"][0],prior)
+                self.assertEqual(fetch.get.call_count,1)
+            store.close()
+    def test_xls_sheet(self):
+        import xlwt
+        wb=xlwt.Workbook(); sheet=wb.add_sheet("Schedule")
+        sheet.write(0,0,"기간"); sheet.write(0,1,"신청")
+        buf=io.BytesIO(); wb.save(buf)
+        result=extract(buf.getvalue(),"example.xls")
+        self.assertEqual(result["status"],"review_required")
+        self.assertIn("신청",result["text"])
+    def test_image_ocr_and_privacy(self):
+        from PIL import Image
+        import subprocess
+        buf=io.BytesIO(); Image.new("RGB",(80,40),"white").save(buf,format="PNG")
+        for output,status in [("가상 신청 안내","review_required"),("학번 성명","privacy_review")]:
+            with patch("parsers.subprocess.run",return_value=subprocess.CompletedProcess([],0,output.encode(),b"")) as proc:
+                result=extract(buf.getvalue(),"example.png")
+                self.assertEqual(result["status"],status)
+                self.assertIn("kor+eng",proc.call_args.args[0])
+                if status=="privacy_review": self.assertFalse(result["text"])
+    def test_zip_safe_and_privacy(self):
+        def make(name):
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,"w") as z:
+                z.writestr(name,hwpx_fixture())
+                z.writestr("../executable.exe",b"not executed")
+            return buf.getvalue()
+        good=extract(make("../fixture.hwpx"),"example.zip")
+        self.assertIn("신청",good["text"])
+        self.assertEqual(good["status"],"review_required")
+        self.assertNotIn("fixture",str(good))
+        private=extract(make("명단.hwpx"),"example.zip")
+        self.assertEqual(private["status"],"privacy_review")
+        self.assertEqual(private["units"],[])
+    def test_error_code_and_size(self):
+        from parsers import ParseFailure
+        from crawler import attachment_error, CurlError
+        with self.assertRaises(ParseFailure) as caught: extract(b"bad","example.pdf")
+        self.assertEqual(attachment_error(caught.exception),"INVALID_PDF_SIGNATURE")
+        self.assertEqual(attachment_error(HTTPError(404)),"HTTP_404")
+        self.assertEqual(attachment_error(CurlError(28)),"CURL_28")
+    def test_selective_retry_preserves_siblings_and_checkpoint(self):
+        from crawler import retry_attachments
+        url="https://www.kau.ac.kr/example.hwpx"
+        good={"filename":"existing.pdf","source_url":"https://www.kau.ac.kr/existing.pdf","parse_status":"ok","extracted":{"text":"unchanged"}}
+        row={"id":"general:1","category":"general","content":"synthetic","status":"review_required","attachments":[dict(good),{"filename":"example.hwpx","source_url":url,"parse_status":"failed"}]}
+        store=Mock(); store.get.return_value=row; store.attachment_candidates.return_value=[("general:1",url)]
+        store.file.return_value=None
+        fetch=Mock(); fetch.get.return_value=(200,{},hwpx_fixture())
+        stats={"attachment_failures":0}
+        retry_attachments(store,fetch,stats,2,["general"])
+        self.assertEqual(fetch.get.call_count,1)
+        self.assertEqual(fetch.get.call_args.args[0],url)
+        self.assertEqual(row["attachments"][0],good)
+        self.assertEqual(row["attachments"][1]["parse_status"],"ok")
+        self.assertEqual(stats["attachment_reprocessed"],{"ok":1})
+        store.checkpoint_page.assert_not_called()
+        store.record_detail.assert_not_called()
+        store.record_attachment_attempt.assert_called_once_with("general:1",url,"ok")
     def test_invalid_documents(self):
         for name in ("bad.pdf","bad.hwp","bad.hwpx"):
             with self.subTest(name=name),self.assertRaises(ValueError):extract(b"<html>error</html>",name)
@@ -84,7 +179,7 @@ class Tests(unittest.TestCase):
             self.assertNotEqual(first["sha256"],second["sha256"]);s.close()
     def test_incremental_metadata_and_conditional_detail(self):
         row=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))[0]
-        detail=DETAIL.replace("안내.hwp","안내.xlsx")
+        detail=DETAIL.replace("안내.hwp","안내.txt")
         with tempfile.TemporaryDirectory() as td:
             store=Store(Path(td)/"state.db")
             store.detail_check=Mock(return_value=None)

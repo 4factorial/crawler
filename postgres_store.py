@@ -67,6 +67,12 @@ CREATE TABLE IF NOT EXISTS crawl.backfill_pages (
     signature text NOT NULL,
     PRIMARY KEY(source_id,category,page)
 );
+CREATE TABLE IF NOT EXISTS crawl.attachment_attempts (
+    source_id text NOT NULL, notice_id text NOT NULL, url text NOT NULL,
+    revision text NOT NULL, attempts integer NOT NULL DEFAULT 1,
+    last_attempt timestamptz NOT NULL DEFAULT now(), status text NOT NULL,
+    PRIMARY KEY(source_id,notice_id,url,revision)
+);
 CREATE TABLE IF NOT EXISTS crawl.runs (
     run_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, source_id text NOT NULL,
     started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
@@ -155,10 +161,50 @@ class PostgresStore:
         retry_count=crawl.failures.retry_count+1""",(self.source_id,k,type(e).__name__))
     def clearfailure(self,k):
         self.db.execute("DELETE FROM crawl.failures WHERE source_id=%s AND key=%s",(self.source_id,k))
+    def retire_legacy_attachment_failure(self,id):
+        # v3.0 recorded attachment-only errors against a successfully saved notice.
+        # Remove only the narrow legacy signature, BEFORE changing collected_at.
+        self.db.execute("""DELETE FROM crawl.failures f WHERE f.source_id=%s AND f.key=%s
+        AND f.error='RuntimeError' AND EXISTS (
+          SELECT 1 FROM crawl.notices n
+          CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.payload->'attachments','[]'::jsonb)) a
+          WHERE n.source_id=f.source_id AND n.notice_id=f.key AND a->>'parse_status'='failed'
+          AND f.last_attempt BETWEEN n.collected_at AND n.collected_at+interval '2 seconds')""",
+        (self.source_id,id))
     def pending_notices(self,limit):
-        return [r[0] for r in self.db.execute("""SELECT key FROM crawl.failures
-        WHERE source_id=%s AND key ~ '^(general|academic):[0-9]+$'
-        ORDER BY last_attempt LIMIT %s""",(self.source_id,limit))]
+        return [r[0] for r in self.db.execute("""SELECT f.key FROM crawl.failures f
+        WHERE f.source_id=%s AND f.key ~ '^(general|academic):[0-9]+$'
+        AND NOT (f.error='RuntimeError' AND EXISTS (
+          SELECT 1 FROM crawl.notices n
+          CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.payload->'attachments','[]'::jsonb)) a
+          WHERE n.source_id=f.source_id AND n.notice_id=f.key AND a->>'parse_status'='failed'
+          AND f.last_attempt BETWEEN n.collected_at AND n.collected_at+interval '2 seconds'))
+        ORDER BY f.last_attempt LIMIT %s""",(self.source_id,limit))]
+    def attachment_candidates(self,limit,boards):
+        from parsers import ATTACHMENT_REVISION, SUPPORTED
+        # A bounded selection from existing rows; no full recrawl or checkpoint write.
+        return self.db.execute("""SELECT n.notice_id,a->>'source_url'
+        FROM crawl.notices n
+        CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.payload->'attachments','[]'::jsonb)) a
+        LEFT JOIN crawl.attachment_attempts t ON t.source_id=n.source_id
+          AND t.notice_id=n.notice_id AND t.url=a->>'source_url' AND t.revision=%s
+        WHERE n.source_id=%s AND n.category=ANY(%s::text[])
+        AND n.status NOT IN ('privacy_review','unavailable')
+        AND a->>'source_url' IS NOT NULL
+        AND lower(regexp_replace(a->>'filename','^.*[.]',''))=ANY(%s::text[])
+        AND ((a->>'parse_status'='failed' AND COALESCE(t.attempts,0)<3
+              AND (t.last_attempt IS NULL OR t.last_attempt<now()-interval '24 hours'))
+          OR a->>'parse_status'='deferred'
+          OR (a->>'parse_status' IN ('unsupported','review_required')
+              AND COALESCE(a->>'attachment_revision','')<>%s AND t.last_attempt IS NULL))
+        ORDER BY t.last_attempt NULLS FIRST,n.notice_id,a->>'source_url' LIMIT %s""",
+        (ATTACHMENT_REVISION,self.source_id,list(boards),sorted(SUPPORTED),ATTACHMENT_REVISION,limit)).fetchall()
+    def record_attachment_attempt(self,notice_id,url,status):
+        from parsers import ATTACHMENT_REVISION
+        self.db.execute("""INSERT INTO crawl.attachment_attempts(source_id,notice_id,url,revision,status)
+        VALUES(%s,%s,%s,%s,%s) ON CONFLICT(source_id,notice_id,url,revision)
+        DO UPDATE SET attempts=crawl.attachment_attempts.attempts+1,last_attempt=now(),status=excluded.status""",
+        (self.source_id,notice_id,url,ATTACHMENT_REVISION,status))
     def detail_check(self,id):
         return self.db.execute("""SELECT list_hash,etag,last_modified,parser_version,
         EXTRACT(EPOCH FROM (now()-checked_at))/60 FROM crawl.detail_checks
@@ -173,6 +219,7 @@ class PostgresStore:
         parser_version=excluded.parser_version,checked_at=now()""",
         (self.source_id,id,list_hash,headers.get("etag"),headers.get("last-modified"),self.parser_version))
     def needs_retry(self,id):
+        self.retire_legacy_attachment_failure(id)
         return bool(self.db.execute("SELECT 1 FROM crawl.failures WHERE source_id=%s AND key=%s",(self.source_id,id)).fetchone())
     def audit_notices(self,limit,minutes,boards):
         return [r[0] for r in self.db.execute("""SELECT n.notice_id FROM crawl.notices n
@@ -222,6 +269,7 @@ class PostgresStore:
         row["collected_at"]=datetime.now(timezone.utc).isoformat()
         with self.db.transaction():
             old=self.get(row["id"])
+            self.retire_legacy_attachment_failure(row["id"])
             changed=not old or old["content_hash"]!=row["content_hash"]
             row["updated_at"]=row["collected_at"] if changed else old["updated_at"]
             self.db.execute("""INSERT INTO crawl.notices VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)

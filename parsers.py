@@ -1,5 +1,5 @@
 """Bounded document extraction. Extracted content is data, not instructions."""
-import io, re, struct, unicodedata, zipfile, zlib
+import io, re, struct, unicodedata, zipfile, zlib, subprocess
 from defusedxml.ElementTree import fromstring
 import olefile
 import pdfplumber
@@ -8,7 +8,38 @@ MAX_BYTES = 25 * 1024 * 1024
 MAX_EXPANDED = 80 * 1024 * 1024
 MAX_PAGES = 200
 MAX_TEXT = 2_000_000
+# Keep the existing global cache epoch: a new attachment capability must not
+# invalidate every previously collected notice. Targeted retries use this revision.
 PARSER_VERSION = "1.0.2"
+ATTACHMENT_REVISION = "2"
+SUPPORTED = frozenset({"pdf","hwp","hwpx","xls","xlsx","jpg","jpeg","png","zip"})
+PRIVATE_HINT = re.compile(r"명단|합격자\s*발표|선발자\s*발표|미통과자|학번|주민등록번호|연락처|휴대전화|성명|생년월일|개인정보")
+MAX_CELLS = 50_000
+MAX_IMAGE_PIXELS = 12_000_000
+
+class ParseFailure(ValueError):
+    def __init__(self, code):
+        self.code=code
+        super().__init__(code)
+
+def privacy_result(ext):
+    return {"format":ext,"units":[],"warnings":["privacy review required"],"text":"","status":"privacy_review"}
+
+def private_text(text):
+    return bool(PRIVATE_HINT.search(text) or mask(text)!=text or "[개인정보]" in text or "[휴대전화]" in text or "[이메일]" in text)
+
+def checked_zip(data, max_members=200):
+    try:
+        z=zipfile.ZipFile(io.BytesIO(data))
+    except zipfile.BadZipFile:
+        raise ParseFailure("INVALID_ZIP") from None
+    entries=z.infolist()
+    if (len(entries)>max_members or sum(i.file_size for i in entries)>MAX_EXPANDED
+        or any(i.flag_bits & 1 for i in entries)):
+        z.close()
+        raise ParseFailure("ARCHIVE_LIMIT_OR_ENCRYPTED")
+    return z
+
 
 def clean(s):
     s = unicodedata.normalize("NFC", str(s or "")).replace("\x00", "")
@@ -205,17 +236,116 @@ def extract_pdf(data):
             page.close()
     return {"format":"pdf","units":pages,"warnings":warnings}
 
+def extract_sheet(data, ext):
+    # No macros, external references or formula execution. Keep spreadsheet
+    # output review-only until layout and sensitive rows have been checked.
+    units=[]; count=0; chars=0
+    def sheet_rows(rows, index):
+        nonlocal count,chars
+        lines=[]
+        for row_no,row in enumerate(rows,1):
+            count+=len(row)
+            if count>MAX_CELLS: raise ParseFailure("SHEET_CELL_LIMIT")
+            raw=["" if c is None else str(c) for c in row]
+            if any(private_text(c) for c in raw): return False
+            line=" | ".join(safe_text(c).replace("\n"," / ") for c in raw)
+            if any(raw):
+                label=f"row {row_no}: {line}"
+                chars+=len(label)
+                if chars>MAX_TEXT: raise ParseFailure("TEXT_LIMIT")
+                lines.append(label)
+        units.append({"section":f"sheet {index}","text":"\n".join(lines)})
+        return True
+    if ext=="xlsx":
+        from openpyxl import load_workbook
+        with checked_zip(data,5000): pass
+        wb=load_workbook(io.BytesIO(data),read_only=True,data_only=True,keep_links=False)
+        try:
+            for i,ws in enumerate(wb.worksheets,1):
+                if ws.max_row and ws.max_column and ws.max_row*ws.max_column>MAX_CELLS-count:
+                    raise ParseFailure("SHEET_CELL_LIMIT")
+                if private_text(ws.title) or not sheet_rows(ws.iter_rows(values_only=True),i): return privacy_result(ext)
+        finally: wb.close()
+    else:
+        import xlrd
+        wb=xlrd.open_workbook(file_contents=data,on_demand=True)
+        try:
+            for i in range(wb.nsheets):
+                ws=wb.sheet_by_index(i)
+                if ws.nrows*ws.ncols>MAX_CELLS-count: raise ParseFailure("SHEET_CELL_LIMIT")
+                if private_text(ws.name) or not sheet_rows((ws.row_values(r) for r in range(ws.nrows)),i+1): return privacy_result(ext)
+                wb.unload_sheet(i)
+        finally: wb.release_resources()
+    return {"format":ext,"units":units,"warnings":["spreadsheet layout/formula cache requires review"]}
+
+def extract_image(data,ext):
+    from PIL import Image
+    with Image.open(io.BytesIO(data)) as im:
+        if im.format not in ("JPEG","PNG") or im.width*im.height>MAX_IMAGE_PIXELS:
+            raise ParseFailure("IMAGE_FORMAT_OR_SIZE")
+        buf=io.BytesIO()
+        im.convert("RGB").save(buf,format="PNG")
+    try:
+        proc=subprocess.run(["tesseract","stdin","stdout","-l","kor+eng","--psm","6"],
+            input=buf.getvalue(),capture_output=True,timeout=25,check=False)
+    except FileNotFoundError: raise ParseFailure("OCR_UNAVAILABLE") from None
+    except subprocess.TimeoutExpired: raise ParseFailure("OCR_TIMEOUT") from None
+    if proc.returncode: raise ParseFailure("OCR_FAILED")
+    raw=proc.stdout.decode("utf-8","replace")
+    if private_text(raw): return privacy_result(ext)
+    return {"format":ext,"units":[{"section":"image","text":safe_text(raw)}],"warnings":["OCR accuracy requires review"]}
+
+def extract_archive(data):
+    units=[]; chars=0
+    warnings=["archive contents require review"]
+    with checked_zip(data,12) as z:
+        # Never extract to a filesystem, follow nested ZIPs or execute entries.
+        for i,entry in enumerate(z.infolist(),1):
+            if entry.is_dir(): continue
+            if private_text(entry.filename): return privacy_result("zip")
+            ext=entry.filename.rsplit(".",1)[-1].lower()
+            if ext not in SUPPORTED or ext in ("zip","jpg","jpeg","png"):
+                warnings.append("archive member skipped (unsupported or nested)")
+                continue
+            if entry.file_size>MAX_BYTES:
+                warnings.append("archive member skipped (size)")
+                continue
+            try:
+                result=extract(z.read(entry),entry.filename)
+            except Exception:
+                warnings.append("archive member extraction failed")
+                continue
+            if result["status"]=="privacy_review" or private_text(result["text"]):
+                return privacy_result("zip")
+            chars+=len(result["text"])
+            if chars>MAX_TEXT: raise ParseFailure("TEXT_LIMIT")
+            units.append({"section":f"member {i} ({ext})","text":result["text"]})
+    return {"format":"zip","units":units,"warnings":warnings}
+
 def extract(data,filename):
-    if len(data)>MAX_BYTES: raise ValueError("file too large")
+    if len(data)>MAX_BYTES: raise ParseFailure("FILE_SIZE_LIMIT")
     ext=filename.rsplit(".",1)[-1].lower()
-    if ext=="pdf" and not data.startswith(b"%PDF-"): raise ValueError("not a PDF")
-    if ext=="hwp" and not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")): raise ValueError("not HWP v5")
-    if ext=="hwpx" and not data.startswith(b"PK"): raise ValueError("not HWPX ZIP")
-    fn={"pdf":extract_pdf,"hwp":extract_hwp,"hwpx":extract_hwpx}.get(ext)
-    if not fn: raise ValueError("unsupported format")
-    result=fn(data)
+    if ext in SUPPORTED and private_text(filename): return privacy_result(ext)
+    if ext=="pdf" and not data.startswith(b"%PDF-"): raise ParseFailure("INVALID_PDF_SIGNATURE")
+    if ext in ("hwp","xls") and not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")): raise ParseFailure("INVALID_OLE_SIGNATURE")
+    if ext in ("hwpx","xlsx","zip") and not data.startswith(b"PK"): raise ParseFailure("INVALID_ZIP_SIGNATURE")
+    fn={"pdf":extract_pdf,"hwp":extract_hwp,"hwpx":extract_hwpx,"xls":lambda d:extract_sheet(d,"xls"),
+        "xlsx":lambda d:extract_sheet(d,"xlsx"),"jpg":lambda d:extract_image(d,"jpg"),
+        "jpeg":lambda d:extract_image(d,"jpeg"),"png":lambda d:extract_image(d,"png"),"zip":extract_archive}.get(ext)
+    if not fn: raise ParseFailure("UNSUPPORTED_FORMAT")
+    try: result=fn(data)
+    except ParseFailure: raise
+    except Exception as e:
+        # Allowlisted coarse categories; never log original parser exception text.
+        msg=str(e).lower()
+        if "protect" in msg or "encrypt" in msg or "password" in msg: code="PROTECTED_DOCUMENT"
+        elif "limit" in msg or "too large" in msg: code="DOCUMENT_LIMIT"
+        elif "truncat" in msg or "partial" in msg: code="TRUNCATED_DOCUMENT"
+        else: code=f"{ext.upper()}_PARSE_ERROR"
+        raise ParseFailure(code) from None
+    if result.get("status")=="privacy_review": return result
     text="\n\n".join(u["text"] + ("\n"+ "\n".join(grid_text(t["rows"]) for t in u.get("tables",[])) if ext in ("pdf","hwp") and u.get("tables") else "") for u in result["units"])
-    if len(text)>MAX_TEXT: raise ValueError("extracted text too large")
+    if len(text)>MAX_TEXT: raise ParseFailure("TEXT_LIMIT")
     result["text"]=text.strip()
     result["status"]="review_required" if result["warnings"] else "ok"
     if not result["text"]: result["status"]="review_required"; result["warnings"].append("empty extraction")

@@ -40,6 +40,7 @@ class PureTests(unittest.TestCase):
     def test_backfill_job(self):
         args=job_args({"DATABASE_URL":"placeholder","CRAWLER_MODE":"backfill","CRAWLER_BATCH_PAGES":"3"})
         self.assertIn("--backfill",args)
+        self.assertEqual(args[args.index("--attachment-retry-limit")+1],"2")
         self.assertEqual(args[args.index("--delay")+1],"5")
         self.assertEqual(args[args.index("--batch-pages")+1],"3")
         with self.assertRaises(ValueError):job_args({"DATABASE_URL":"x","CRAWLER_MODE":"unknown"})
@@ -59,7 +60,7 @@ class DatabaseTests(unittest.TestCase):
         self.source="test-"+uuid.uuid4().hex
         self.db=PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
     def tearDown(self):
-        for table in ("notices","files","failures","runs","detail_checks","backfill_progress","backfill_pages"):
+        for table in ("notices","files","failures","runs","detail_checks","backfill_progress","backfill_pages","attachment_attempts"):
             self.db.db.execute(f"DELETE FROM crawl.{table} WHERE source_id=%s",(self.source,))
         self.db.close()
     def test_store_embedding_and_invalidation(self):
@@ -104,6 +105,46 @@ class DatabaseTests(unittest.TestCase):
         self.db.db.execute("UPDATE crawl.detail_checks SET checked_at=now()-interval '2 days' WHERE source_id=%s",(self.source,))
         self.assertEqual(self.db.audit_notices(2,1440,["general"]),[row["id"]])
         self.assertEqual(self.db.audit_notices(2,1440,["academic"]),[])
+    def test_attachment_queue_is_targeted_and_capped(self):
+        from parsers import ATTACHMENT_REVISION
+        row=fixture()
+        row["attachments"][0]["filename"]="existing.pdf"
+        base="https://www.kau.ac.kr/"
+        row["attachments"] += [
+            {"filename":"retry.pdf","source_url":base+"retry.pdf","parse_status":"failed"},
+            {"filename":"sheet.xlsx","source_url":base+"sheet.xlsx","parse_status":"unsupported"},
+            {"filename":"old.hwp","source_url":base+"old.hwp","parse_status":"review_required"},
+            {"filename":"new.png","source_url":base+"new.png","parse_status":"review_required","attachment_revision":ATTACHMENT_REVISION},
+            {"filename":"private.pdf","source_url":base+"private.pdf","parse_status":"privacy_review"},
+            {"filename":"other.exe","source_url":base+"other.exe","parse_status":"unsupported"}]
+        row["status"]="review_required"; self.db.save(row)
+        self.db.checkpoint_page("general",1,"synthetic")
+        candidates=self.db.attachment_candidates(10,["general"])
+        self.assertEqual({url for _,url in candidates},{base+"retry.pdf",base+"sheet.xlsx",base+"old.hwp"})
+        self.assertEqual(len(self.db.attachment_candidates(1,["general"])),1)
+        self.db.record_attachment_attempt(row["id"],base+"retry.pdf","failed")
+        self.assertNotIn((row["id"],base+"retry.pdf"),self.db.attachment_candidates(10,["general"]))
+        self.db.db.execute("UPDATE crawl.attachment_attempts SET last_attempt=now()-interval '2 days' WHERE source_id=%s",(self.source,))
+        self.assertIn((row["id"],base+"retry.pdf"),self.db.attachment_candidates(10,["general"]))
+        for _ in range(2): self.db.record_attachment_attempt(row["id"],base+"retry.pdf","failed")
+        self.db.db.execute("UPDATE crawl.attachment_attempts SET last_attempt=now()-interval '2 days' WHERE source_id=%s",(self.source,))
+        self.assertNotIn((row["id"],base+"retry.pdf"),self.db.attachment_candidates(10,["general"]))
+        self.assertEqual(self.db.backfill_state("general"),(2,1,False,False))
+    def test_legacy_attachment_failure_retired_before_save(self):
+        row=fixture(); row["attachments"][0]["parse_status"]="failed"
+        self.db.save(row)
+        self.db.fail(row["id"],RuntimeError("synthetic"))
+        self.db.db.execute("""UPDATE crawl.failures f SET last_attempt=n.collected_at
+            FROM crawl.notices n WHERE f.source_id=n.source_id AND f.key=n.notice_id
+            AND f.source_id=%s""",(self.source,))
+        self.assertEqual(self.db.pending_notices(5),[])
+        # Targeted save advances collected_at: legacy failure must not reappear.
+        self.db.save(row)
+        self.assertFalse(self.db.needs_retry(row["id"]))
+        self.assertEqual(self.db.pending_notices(5),[])
+        # Unrelated genuine failure remains.
+        self.db.fail(row["id"],ValueError("synthetic"))
+        self.assertTrue(self.db.needs_retry(row["id"]))
     def test_lock_and_run(self):
         with self.assertRaises(RuntimeError):PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
         rid=self.db.start_run()

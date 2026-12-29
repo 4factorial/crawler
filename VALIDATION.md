@@ -54,3 +54,20 @@ DB 전달 및 심사용 API는 팀 합의 후 연결. Dockerfile 구성 완료, 
 - 운영 로그: 신규 공지 80건, 요청 160건, 공지 실패 0, 첨부 실패 5(PDF 2/HWP 2/HWPX 1), 일반·학사 다음 페이지 19. 기존 종료 정책은 첨부 실패만 있어도 종료 코드 1을 반환.
 - 공지 처리가 성공하고 첨부만 실패한 배치는 partial로 기록하고 종료 코드 0 반환. 실패 큐와 첨부 상태는 유지. 공지 실패·치명적 오류·성공 공지 없이 실패한 배치·명시적 개별 공지 조회 실패는 비정상 종료 유지. 첨부 오류 종류를 안전한 클래스명/HTTP 상태로 집계.
 - 실제 실패 파일 원인은 아직 미확인. 재배포 후 로그와 재시도 결과 검증 필요.
+
+## v3.2 — Targeted attachment recovery (synthetic data only)
+
+Changes: unchanged global parser/cache epoch; additive attachment-attempt
+table; target only failed/deferred/newly supported unsupported/older review
+attachments; preserve successful siblings and checkpoints. New parsers:
+XLS/XLSX, PNG/JPEG OCR, bounded ZIP. Known privacy hints discard extracted
+content; new formats are review-only. Download/parser reason codes are
+sanitized. Default two extra files after the crawl, cooldown/attempt cap.
+No production database or school data accessed during development.
+
+Validation: local Python syntax compilation and six dependency-free regression
+tests passed. Remote CI is required for dependency-based tests and isolated
+PostgreSQL/pgvector integration, including queue filters, cooldown, attempt
+cap, and checkpoint retention. OCR invocation is mocked in the parser test;
+real Korean OCR quality, Railway image build and live recovery require
+post-deployment verification. Local dependency installation unavailable.

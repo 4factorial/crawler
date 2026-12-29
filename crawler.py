@@ -5,14 +5,15 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode
 from urllib.robotparser import RobotFileParser
 from bs4 import BeautifulSoup
-from parsers import extract, safe_text, grid_text, MAX_BYTES, PARSER_VERSION
+from parsers import extract, safe_text, grid_text, MAX_BYTES, PARSER_VERSION, ATTACHMENT_REVISION, SUPPORTED, ParseFailure, private_text
 
 BASE="https://www.kau.ac.kr"
 BOARDS={"general":("notice.php","s1101"),"academic":("acdnoti.php","s1201")}
 AGENT="KAU-chatbot-crawler/1.0"
 ALLOWED={"www.kau.ac.kr","kau.ac.kr"}
 MAX_HTML=5*1024*1024
-EXTENSIONS={".pdf",".hwp",".hwpx"}
+EXTENSIONS={"."+ext for ext in SUPPORTED}
+EXTENDED_FORMATS=EXTENSIONS-{".pdf",".hwp",".hwpx"}
 PERSONAL_LIST=re.compile(r"명단|합격자\s*발표|선발자\s*발표|대상자\s*명단|미통과자")
 def now(): return datetime.now(timezone.utc).isoformat()
 def digest(data): return hashlib.sha256(data).hexdigest()
@@ -30,6 +31,14 @@ def board_url(category,page):
     return f"{BASE}/kaulife/{board}?"+urlencode({"code":code,"page":page})
 class HTTPError(RuntimeError):
     def __init__(self,status): self.status=status; super().__init__(f"HTTP {status}")
+class CurlError(RuntimeError):
+    def __init__(self,code): self.code=code; super().__init__(f"CURL_{code}")
+def attachment_error(e):
+    if isinstance(e,HTTPError): return f"HTTP_{e.status}"
+    if isinstance(e,CurlError): return f"CURL_{e.code}"
+    if isinstance(e,ParseFailure): return e.code
+    if isinstance(e,subprocess.TimeoutExpired): return "DOWNLOAD_TIMEOUT"
+    return type(e).__name__
 class Fetcher:
     """curl uses OS trust store; no TLS disable, no automatic redirect."""
     def __init__(self,delay=2.0,retries=2):
@@ -45,7 +54,7 @@ class Fetcher:
                 if "\r" in v or "\n" in v: raise ValueError("invalid header")
                 cmd += ["--header",f"{k}: {v}"]
             res=subprocess.run(cmd+[url],capture_output=True,text=True,timeout=75)
-            if res.returncode: raise RuntimeError(f"curl error {res.returncode}: {res.stderr.strip()[:150]}")
+            if res.returncode: raise CurlError(res.returncode)
             h={}
             for line in hp.read_text(errors="replace").splitlines():
                 if line.startswith("HTTP/"): h={}
@@ -162,24 +171,26 @@ class Store:
                 f.write(payload+"\n")
         os.replace(temp,out)
     def close(self):self.db.close()
-def attachment(a,fetch,store):
+def attachment(a,fetch,store,*,force=False):
     ext=Path(a["filename"]).suffix.lower()
-    if PERSONAL_LIST.search(a["filename"]):return {**a,"parse_status":"privacy_review"}
+    if private_text(a["filename"]):return {**a,"parse_status":"privacy_review","attachment_revision":ATTACHMENT_REVISION}
     if ext not in EXTENSIONS: return {**a,"parse_status":"unsupported"}
     url=valid_url(a["source_url"]); prior=store.file(url); headers={}
-    if prior and prior[3]==PARSER_VERSION:
+    if not force and prior and prior[3]==PARSER_VERSION:
         if prior[1]:headers["If-None-Match"]=prior[1]
         if prior[2]:headers["If-Modified-Since"]=prior[2]
     status,h,data=fetch.get(url,MAX_BYTES,headers)
     if status==304:
-        if not prior or prior[3]!=PARSER_VERSION: raise ValueError("unexpected 304")
+        if force or not prior or prior[3]!=PARSER_VERSION: raise ValueError("unexpected 304")
         sha=prior[0]; result=json.loads(prior[4])
     else:
         sha=digest(data)
-        if prior and prior[0]==sha and prior[3]==PARSER_VERSION:result=json.loads(prior[4])
-        else: result=extract(data,a["filename"])
+        if not force and prior and prior[0]==sha and prior[3]==PARSER_VERSION:result=json.loads(prior[4])
+        else:
+            result=extract(data,a["filename"])
+            result["attachment_revision"]=ATTACHMENT_REVISION
         store.savefile(url,sha,h,result)
-    return {**a,"sha256":sha,"parse_status":result["status"],"extracted":result}
+    return {**a,"sha256":sha,"parse_status":result["status"],"extracted":result,"attachment_revision":result.get("attachment_revision","")}
 def list_hash(row):
     if not row.get("title") or not row.get("published_at"): return None
     return digest(encode([row.get(k) for k in ("id","title","department","published_at","has_attachment")]).encode())
@@ -226,15 +237,29 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
             return
         for i,a in enumerate(row["attachments"]):
             try:
-                row["attachments"][i]=attachment(a,fetch,store)
-                store.clearfailure(a["source_url"])
+                if backfill and Path(a["filename"]).suffix.lower() in EXTENDED_FORMATS:
+                    # Heavy new formats are queued instead of expanding the
+                    # network/CPU budget of the historical collection pass.
+                    prior=next((x for x in (old or {}).get("attachments",[]) if x["source_url"]==a["source_url"] and x["filename"]==a["filename"]),None)
+                    if private_text(a["filename"]):
+                        row["attachments"][i]={**a,"parse_status":"privacy_review","attachment_revision":ATTACHMENT_REVISION}
+                    elif prior:
+                        # Preserve recovery state on detail rechecks, including failures
+                        # subject to cooldown/cap. Normal audits revalidate changed files.
+                        row["attachments"][i]=prior
+                    else:
+                        row["attachments"][i]={**a,"parse_status":"deferred"}
+                else:
+                    row["attachments"][i]=attachment(a,fetch,store)
+                    store.clearfailure(a["source_url"])
             except Exception as e:
-                row["attachments"][i]={**a,"parse_status":"failed","error":type(e).__name__}
+                row["attachments"][i]={**a,"parse_status":"failed","error":attachment_error(e),"attachment_revision":ATTACHMENT_REVISION}
                 store.fail(a["source_url"],e); stats["attachment_failures"]+=1
-                reason=f"HTTP_{e.status}" if isinstance(e,HTTPError) else type(e).__name__
+                reason=attachment_error(e)
                 reasons=stats.setdefault("attachment_error_types",{})
                 reasons[reason]=reasons.get(reason,0)+1
                 print(f"ATTACHMENT FAILED {reason}",flush=True)
+                if hasattr(store,"record_attachment_attempt"): store.record_attachment_attempt(row["id"],a["source_url"],"failed")
                 if stop_error(e):raise
             a=row["attachments"][i]
             status=a["parse_status"]; ext=Path(a["filename"]).suffix.lower()
@@ -244,11 +269,10 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
         changed=store.save(row); stats["changed"]+=int(changed)
         key="new" if not old else "updated" if changed else "unchanged"
         stats[key]=stats.get(key,0)+1
-        if any(a["parse_status"]=="failed" for a in row["attachments"]):
-            store.fail(row["id"],RuntimeError("attachment extraction failed"))
-        else:
-            store.clearfailure(row["id"])
-            if hasattr(store,"record_detail"): store.record_detail(row["id"],fingerprint,h)
+        # The notice is durable even when only an attachment failed. The
+        # attachment queue owns subsequent retries, not the whole notice queue.
+        store.clearfailure(row["id"])
+        if hasattr(store,"record_detail"): store.record_detail(row["id"],fingerprint,h)
         stats["notices"][row["category"]]=stats["notices"].get(row["category"],0)+1
         print(f"{row['id']} | "+", ".join(f"{Path(a['filename']).suffix}:{a['parse_status']}" for a in row["attachments"]),flush=True)
     except Exception as e:
@@ -256,6 +280,45 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
             store.mark_unavailable(row["id"])
         store.fail(row["id"],e);stats["notice_failures"]+=1;print(f"{row['id']} FAILED {type(e).__name__}",flush=True)
         if stop_error(e):raise
+def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
+    """Only target stored attachment metadata. Never fetch the notice itself,
+    alter checkpoints or touch successful siblings in this path."""
+    if not limit or not hasattr(store,"attachment_candidates"): return
+    end=time.monotonic()+budget_seconds
+    for notice_id,url in store.attachment_candidates(limit,boards):
+        if time.monotonic()>=end: break
+        row=store.get(notice_id)
+        if not row or row.get("status") in ("privacy_review","unavailable"): continue
+        for i,a in enumerate(row.get("attachments",[])):
+            if a["source_url"]!=url or a["parse_status"] not in ("failed","unsupported","review_required","deferred"): continue
+            if Path(a["filename"]).suffix.lower() not in EXTENSIONS: continue
+            if a["parse_status"] not in ("failed","deferred") and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
+            meta={k:a[k] for k in ("filename","source_url")}
+            blocked=None
+            try:
+                result=attachment(meta,fetch,store,force=True)
+                store.clearfailure(url)
+            except Exception as e:
+                reason=attachment_error(e)
+                result={**meta,"parse_status":"failed","error":reason,"attachment_revision":ATTACHMENT_REVISION}
+                store.fail(url,e)
+                stats["attachment_failures"]+=1
+                reasons=stats.setdefault("attachment_error_types",{})
+                reasons[reason]=reasons.get(reason,0)+1
+                if stop_error(e): blocked=e
+            result["attachment_revision"]=ATTACHMENT_REVISION
+            row["attachments"][i]=result
+            row["status"]="review_required" if not row.get("content") or row.get("image_count") or any(x["parse_status"]!="ok" for x in row["attachments"]) else "ok"
+            store.save(row)
+            store.record_attachment_attempt(notice_id,url,result["parse_status"])
+            counts=stats.setdefault("attachment_reprocessed",{})
+            status=result["parse_status"]
+            counts[status]=counts.get(status,0)+1
+            # No filenames, links, document bodies or exception messages in logs.
+            print(f"ATTACHMENT REPROCESS {status}",flush=True)
+            if blocked: raise blocked
+            break
+
 def run_backfill(args,fetch,store,stats):
     # Round-robin by board, at most N list pages per board. A page checkpoint
     # advances only after all rows have been attempted and writes are durable.
@@ -291,7 +354,7 @@ def run_outcome(stats,exit_code=0,strict=False):
     """A durably recorded attachment-only failure is partial, not a fatal batch."""
     if exit_code or stats["notice_failures"]: return "failed",1
     if stats["attachment_failures"]:
-        if strict or not sum(stats["notices"].values()): return "failed",1
+        if strict or not (sum(stats["notices"].values()) or sum(stats.get("attachment_reprocessed",{}).values())): return "failed",1
         return "partial",0
     return "ok",0
 def run(args):
@@ -303,7 +366,7 @@ def run(args):
     else: store=Store(Path(args.state))
     run_id=store.start_run() if hasattr(store,"start_run") else None
     stats={"started_at":now(),"notices":{},"attachments":{},"changed":0,"notice_failures":0,"attachment_failures":0}
-    seen=set(); exit_code=0
+    seen=set(); exit_code=0; started=time.monotonic()
     try:
         if args.backfill:
             run_backfill(args,fetch,store,stats)
@@ -337,6 +400,8 @@ def run(args):
                     if token in seen: continue
                     cat,seq=token.split(":",1)
                     ingest({"id":token,"notice_id":seq,"category":cat,"source_url":canonical(cat,seq),"title":"","published_at":None,"department":None},fetch,store,stats)
+        if not args.notice and time.monotonic()-started<20*60:
+            retry_attachments(store,fetch,stats,args.attachment_retry_limit,args.board)
     except Exception as e:
         print(f"CRAWL STOPPED: {type(e).__name__}",flush=True);stats["fatal_error"]=type(e).__name__;exit_code=1
     finally:
@@ -363,6 +428,7 @@ def main():
     ap.add_argument("--audit-limit",type=int,default=0)
     ap.add_argument("--audit-minutes",type=int,default=1440)
     ap.add_argument("--retry-limit",type=int,default=5)
+    ap.add_argument("--attachment-retry-limit",type=int,default=0)
     ap.add_argument("--board",nargs="+",choices=BOARDS,default=list(BOARDS))
     ap.add_argument("--pages",type=int,default=2);ap.add_argument("--limit",type=int,default=10)
     ap.add_argument("--since",help="YYYY-MM-DD, optional cutoff")
@@ -373,7 +439,7 @@ def main():
     ap.add_argument("--report",default=os.getenv("CRAWLER_REPORT","data/report.json"))
     ap.add_argument("--file",type=Path,help="Parse one local attachment without network")
     a=ap.parse_args()
-    if not 1<=a.batch_pages<=20 or a.recheck_minutes<0 or not 0<=a.audit_limit<=20 or a.audit_minutes<60:
+    if not 0<=a.attachment_retry_limit<=10 or not 1<=a.batch_pages<=20 or a.recheck_minutes<0 or not 0<=a.audit_limit<=20 or a.audit_minutes<60:
         ap.error("invalid batch/recheck/audit limits")
     if a.backfill and (a.notice or a.since or a.start_page!=1 or a.delay<5):
         ap.error("backfill requires full scope, no manual start page, delay >=5 seconds")
