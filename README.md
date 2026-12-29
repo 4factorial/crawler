@@ -7,7 +7,7 @@ Python 3.12, curl 및 OS CA 인증서 필요. 별도 API 키는 사용하지 않
 ```sh
 python -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements.txt xlwt==1.3.0
 python -m unittest -v test_crawler
 # 실제 사이트 검증은 작은 범위부터 (기본 요청 간격 2초)
 python crawler.py --pages 1 --limit 4

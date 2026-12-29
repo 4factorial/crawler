@@ -130,6 +130,21 @@ class DatabaseTests(unittest.TestCase):
         self.db.db.execute("UPDATE crawl.attachment_attempts SET last_attempt=now()-interval '2 days' WHERE source_id=%s",(self.source,))
         self.assertNotIn((row["id"],base+"retry.pdf"),self.db.attachment_candidates(10,["general"]))
         self.assertEqual(self.db.backfill_state("general"),(2,1,False,False))
+    def test_legacy_attachment_failure_retired_before_save(self):
+        row=fixture(); row["attachments"][0]["parse_status"]="failed"
+        self.db.save(row)
+        self.db.fail(row["id"],RuntimeError("synthetic"))
+        self.db.db.execute("""UPDATE crawl.failures f SET last_attempt=n.collected_at
+            FROM crawl.notices n WHERE f.source_id=n.source_id AND f.key=n.notice_id
+            AND f.source_id=%s""",(self.source,))
+        self.assertEqual(self.db.pending_notices(5),[])
+        # Targeted save advances collected_at: legacy failure must not reappear.
+        self.db.save(row)
+        self.assertFalse(self.db.needs_retry(row["id"]))
+        self.assertEqual(self.db.pending_notices(5),[])
+        # Unrelated genuine failure remains.
+        self.db.fail(row["id"],ValueError("synthetic"))
+        self.assertTrue(self.db.needs_retry(row["id"]))
     def test_lock_and_run(self):
         with self.assertRaises(RuntimeError):PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
         rid=self.db.start_run()

@@ -325,6 +325,7 @@ def extract_archive(data):
 def extract(data,filename):
     if len(data)>MAX_BYTES: raise ParseFailure("FILE_SIZE_LIMIT")
     ext=filename.rsplit(".",1)[-1].lower()
+    if ext in SUPPORTED and private_text(filename): return privacy_result(ext)
     if ext=="pdf" and not data.startswith(b"%PDF-"): raise ParseFailure("INVALID_PDF_SIGNATURE")
     if ext in ("hwp","xls") and not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")): raise ParseFailure("INVALID_OLE_SIGNATURE")
     if ext in ("hwpx","xlsx","zip") and not data.startswith(b"PK"): raise ParseFailure("INVALID_ZIP_SIGNATURE")

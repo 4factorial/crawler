@@ -5,7 +5,7 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit, parse_qs, urlencode
 from urllib.robotparser import RobotFileParser
 from bs4 import BeautifulSoup
-from parsers import extract, safe_text, grid_text, MAX_BYTES, PARSER_VERSION, ATTACHMENT_REVISION, SUPPORTED, ParseFailure
+from parsers import extract, safe_text, grid_text, MAX_BYTES, PARSER_VERSION, ATTACHMENT_REVISION, SUPPORTED, ParseFailure, private_text
 
 BASE="https://www.kau.ac.kr"
 BOARDS={"general":("notice.php","s1101"),"academic":("acdnoti.php","s1201")}
@@ -173,7 +173,7 @@ class Store:
     def close(self):self.db.close()
 def attachment(a,fetch,store,*,force=False):
     ext=Path(a["filename"]).suffix.lower()
-    if PERSONAL_LIST.search(a["filename"]):return {**a,"parse_status":"privacy_review"}
+    if private_text(a["filename"]):return {**a,"parse_status":"privacy_review","attachment_revision":ATTACHMENT_REVISION}
     if ext not in EXTENSIONS: return {**a,"parse_status":"unsupported"}
     url=valid_url(a["source_url"]); prior=store.file(url); headers={}
     if not force and prior and prior[3]==PARSER_VERSION:
@@ -216,7 +216,6 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
             if check[1]: headers["If-None-Match"]=check[1]
             if check[2]: headers["If-Modified-Since"]=check[2]
         status,h,html=fetch.get(row["source_url"],headers=headers)
-        detail_status=status
         if status==304:
             if not headers or not usable: raise ValueError("unexpected detail 304")
             row.update(cached_detail(old))
@@ -241,10 +240,12 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
                 if backfill and Path(a["filename"]).suffix.lower() in EXTENDED_FORMATS:
                     # Heavy new formats are queued instead of expanding the
                     # network/CPU budget of the historical collection pass.
-                    prior=next((x for x in (old or {}).get("attachments",[]) if x["source_url"]==a["source_url"] and x.get("attachment_revision")==ATTACHMENT_REVISION),None)
-                    if PERSONAL_LIST.search(a["filename"]):
-                        row["attachments"][i]={**a,"parse_status":"privacy_review"}
-                    elif prior and prior.get("parse_status") in ("ok","review_required","privacy_review") and detail_status==304:
+                    prior=next((x for x in (old or {}).get("attachments",[]) if x["source_url"]==a["source_url"] and x["filename"]==a["filename"]),None)
+                    if private_text(a["filename"]):
+                        row["attachments"][i]={**a,"parse_status":"privacy_review","attachment_revision":ATTACHMENT_REVISION}
+                    elif prior:
+                        # Preserve recovery state on detail rechecks, including failures
+                        # subject to cooldown/cap. Normal audits revalidate changed files.
                         row["attachments"][i]=prior
                     else:
                         row["attachments"][i]={**a,"parse_status":"deferred"}
@@ -291,7 +292,7 @@ def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
         for i,a in enumerate(row.get("attachments",[])):
             if a["source_url"]!=url or a["parse_status"] not in ("failed","unsupported","review_required","deferred"): continue
             if Path(a["filename"]).suffix.lower() not in EXTENSIONS: continue
-            if a["parse_status"]!="failed" and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
+            if a["parse_status"] not in ("failed","deferred") and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
             meta={k:a[k] for k in ("filename","source_url")}
             blocked=None
             try:

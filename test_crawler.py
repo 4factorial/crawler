@@ -53,6 +53,30 @@ class Tests(unittest.TestCase):
         self.assertEqual(private["status"],"privacy_review")
         self.assertFalse(private["text"])
         self.assertFalse(private["units"])
+    def test_standalone_filename_privacy_preflight(self):
+        fetch=Mock();store=Mock()
+        result=attachment({"filename":"학번.xlsx","source_url":"https://www.kau.ac.kr/sheet.xlsx"},fetch,store)
+        self.assertEqual(result["parse_status"],"privacy_review")
+        fetch.get.assert_not_called()
+        store.savefile.assert_not_called()
+        self.assertEqual(extract(b"synthetic","학번.xlsx")["status"],"privacy_review")
+    def test_backfill_preserves_recovered_and_failed_attachments_on_200(self):
+        row=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))[0]
+        detail=DETAIL.replace("example.hwp","example.xlsx").replace("안내.hwp","안내.xlsx")
+        def stats(): return {"notices":{},"attachments":{},"changed":0,"notice_failures":0,"attachment_failures":0}
+        with tempfile.TemporaryDirectory() as td:
+            store=Store(Path(td)/"state.db");fetch=Mock()
+            fetch.get.return_value=(200,{},detail)
+            ingest(dict(row),fetch,store,stats(),backfill=True)
+            for status in ("review_required","failed","privacy_review"):
+                old=store.get(row["id"])
+                old["attachments"][0].update(parse_status=status,attachment_revision="2")
+                if status=="review_required": old["attachments"][0]["extracted"]={"text":"synthetic"}
+                prior=dict(old["attachments"][0]); store.save(old)
+                fetch.reset_mock(); ingest(dict(row),fetch,store,stats(),backfill=True)
+                self.assertEqual(store.get(row["id"])["attachments"][0],prior)
+                self.assertEqual(fetch.get.call_count,1)
+            store.close()
     def test_xls_sheet(self):
         import xlwt
         wb=xlwt.Workbook(); sheet=wb.add_sheet("Schedule")

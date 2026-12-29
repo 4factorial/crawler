@@ -161,6 +161,16 @@ class PostgresStore:
         retry_count=crawl.failures.retry_count+1""",(self.source_id,k,type(e).__name__))
     def clearfailure(self,k):
         self.db.execute("DELETE FROM crawl.failures WHERE source_id=%s AND key=%s",(self.source_id,k))
+    def retire_legacy_attachment_failure(self,id):
+        # v3.0 recorded attachment-only errors against a successfully saved notice.
+        # Remove only the narrow legacy signature, BEFORE changing collected_at.
+        self.db.execute("""DELETE FROM crawl.failures f WHERE f.source_id=%s AND f.key=%s
+        AND f.error='RuntimeError' AND EXISTS (
+          SELECT 1 FROM crawl.notices n
+          CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.payload->'attachments','[]'::jsonb)) a
+          WHERE n.source_id=f.source_id AND n.notice_id=f.key AND a->>'parse_status'='failed'
+          AND f.last_attempt BETWEEN n.collected_at AND n.collected_at+interval '2 seconds')""",
+        (self.source_id,id))
     def pending_notices(self,limit):
         return [r[0] for r in self.db.execute("""SELECT f.key FROM crawl.failures f
         WHERE f.source_id=%s AND f.key ~ '^(general|academic):[0-9]+$'
@@ -209,6 +219,7 @@ class PostgresStore:
         parser_version=excluded.parser_version,checked_at=now()""",
         (self.source_id,id,list_hash,headers.get("etag"),headers.get("last-modified"),self.parser_version))
     def needs_retry(self,id):
+        self.retire_legacy_attachment_failure(id)
         return bool(self.db.execute("SELECT 1 FROM crawl.failures WHERE source_id=%s AND key=%s",(self.source_id,id)).fetchone())
     def audit_notices(self,limit,minutes,boards):
         return [r[0] for r in self.db.execute("""SELECT n.notice_id FROM crawl.notices n
@@ -258,6 +269,7 @@ class PostgresStore:
         row["collected_at"]=datetime.now(timezone.utc).isoformat()
         with self.db.transaction():
             old=self.get(row["id"])
+            self.retire_legacy_attachment_failure(row["id"])
             changed=not old or old["content_hash"]!=row["content_hash"]
             row["updated_at"]=row["collected_at"] if changed else old["updated_at"]
             self.db.execute("""INSERT INTO crawl.notices VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
