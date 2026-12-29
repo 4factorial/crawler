@@ -1,7 +1,7 @@
 import io,json,tempfile,unittest,zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
-from crawler import parse_list,parse_detail,Store,attachment,valid_url,canonical,Fetcher,HTTPError,ingest,list_hash,run_backfill
+from crawler import parse_list,parse_detail,Store,attachment,valid_url,canonical,Fetcher,HTTPError,ingest,list_hash,run_backfill,run_outcome
 from parsers import extract,safe_text,records,paragraph_text,MAX_BYTES,hwp_tables
 import struct
 LIST = '''<div id="sub_article"><table class="table_board"><tbody>
@@ -13,6 +13,14 @@ def hwpx_fixture():
         z.writestr("Contents/section0.xml",'''<hs:sec xmlns:hs="urn:sec" xmlns:hp="urn:hp"><hp:p><hp:run><hp:t>2027년 신청 안내</hp:t><hp:tbl><hp:tr><hp:tc><hp:cellAddr rowAddr="0" colAddr="0"/><hp:cellSpan rowSpan="1" colSpan="1"/><hp:subList><hp:p><hp:run><hp:t>신청 기간</hp:t></hp:run></hp:p></hp:subList></hp:tc><hp:tc><hp:cellAddr rowAddr="0" colAddr="1"/><hp:subList><hp:p><hp:run><hp:t>1월 10일</hp:t></hp:run></hp:p></hp:subList></hp:tc></hp:tr></hp:tbl><hp:t>신청서 제출</hp:t></hp:run></hp:p></hs:sec>''')
     return buf.getvalue()
 class Tests(unittest.TestCase):
+    def test_run_outcomes(self):
+        stats={"notices":{"general":40,"academic":40},"notice_failures":0,"attachment_failures":5}
+        self.assertEqual(run_outcome(stats),("partial",0))
+        self.assertEqual(run_outcome(stats,1),("failed",1))
+        self.assertEqual(run_outcome(stats,strict=True),("failed",1))
+        self.assertEqual(run_outcome(dict(stats,notice_failures=1)),("failed",1))
+        self.assertEqual(run_outcome(dict(stats,notices={})),("failed",1))
+        self.assertEqual(run_outcome(dict(stats,attachment_failures=0)),("ok",0))
     def test_list(self):
         row=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))[0]
         self.assertEqual(row["notice_id"],"10001");self.assertEqual(row["department"],"테스트부서")
