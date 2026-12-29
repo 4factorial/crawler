@@ -8,7 +8,7 @@ def job_args(env):
     mode=env.get("CRAWLER_MODE","incremental")
     if mode not in ("incremental","backfill"):
         raise ValueError("CRAWLER_MODE must be incremental or backfill")
-    args=["--store","postgres","--no-export"]
+    args=["--store","postgres","--no-export","--attachment-retry-limit",env.get("CRAWLER_ATTACHMENT_RETRY_LIMIT","2")]
     if mode=="backfill":
         if env.get("CRAWLER_SINCE"):
             raise ValueError("remove CRAWLER_SINCE for full backfill")

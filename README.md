@@ -144,3 +144,38 @@ SELECT count(*) FROM crawl.chunks WHERE source_id='kau-main';
 ```
 
 수집 단계에서는 임베딩 모델/API를 호출하지 않습니다. 벡터 생성 워커는 AI 팀 연동이 별도로 필요합니다. 실제 데이터·DB 비밀번호·접속 URL을 보고서/GitHub에 추가하지 마세요.
+
+### v3.2: targeted attachment recovery (no backfill reset)
+
+- The global cache epoch stays at `1.0.2`. Existing PostgreSQL notices,
+  file cache, embeddings and backfill page checkpoints are not reset.
+- New capabilities: XLS/XLSX cell extraction without executing formulas or
+  macros; PNG/JPEG local Korean/English Tesseract OCR; bounded ZIP inspection
+  of PDF/HWP/HWPX/XLS/XLSX members (no filesystem extraction, nested ZIP,
+  embedded images or executable members). All newly supported formats remain
+  review-only; suspected personal-list content is discarded and marked
+  `privacy_review`. Existing PDF/HWP/HWPX failures receive sanitized reason
+  codes; damaged/protected/missing originals may remain unresolved.
+- During backfill, new heavy formats are marked `deferred` for the targeted
+  queue. After each normal batch, the same worker/DB lock processes at most
+  `CRAWLER_ATTACHMENT_RETRY_LIMIT` eligible stored attachments (default 2;
+  range 0–10; zero disables). It fetches only selected attachment URLs, not
+  entire notices or successful siblings. Existing `failed`, newly supported
+  `unsupported`, `deferred`, and older-revision `review_required` are
+  eligible. `ok` and `privacy_review` are excluded. Failed attempts are
+  spaced at least 24 hours apart in this queue, max 3 attempts per revision
+  (ordinary changed-notice crawls can still retry); revision-marked review
+  results are not repeatedly attempted. Unavailable attachments remain visible
+  in operational metadata, not searchable.
+- Recovery runs after normal work, not before; skipped when the normal run
+  already took 20 minutes; 120-second soft budget between recovery files.
+  Individual downloads and document parsing can exceed the soft budget.
+  Existing robots, request delay, HTTP stop policies and DB lock still apply.
+  Logs show aggregate status and sanitized error codes. No separate service,
+  DB URL changes, manual checkpoint reset or shared storage required.
+- Railway: retain the current cron, CRAWLER_MODE=backfill, batch size and
+  DATABASE_URL. Monitor `attachment_reprocessed`, `attachment_error_types`
+  and `backfill.next_page`. If runs approach 30 minutes, use
+  `CRAWLER_ATTACHMENT_RETRY_LIMIT=0` temporarily. After historical scan
+  finishes, continue incremental crawls and optionally raise the limit
+  cautiously. Review required files are not automatically promoted to search.
