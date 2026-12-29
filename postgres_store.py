@@ -261,7 +261,7 @@ class PostgresStore:
         self.db.execute("UPDATE crawl.runs SET status='interrupted',finished_at=now() WHERE source_id=%s AND status='running'",(self.source_id,))
         return self.db.execute("INSERT INTO crawl.runs(source_id) VALUES(%s) RETURNING run_id",(self.source_id,)).fetchone()[0]
     def finish_run(self,run_id,stats,ok):
-        self.db.execute("UPDATE crawl.runs SET finished_at=now(),status=%s,stats=%s WHERE run_id=%s",("ok" if ok else "failed",self.json(stats),run_id))
+        self.db.execute("UPDATE crawl.runs SET finished_at=now(),status=%s,stats=%s WHERE run_id=%s",("ok" if ok else "partial" if stats.get("outcome")=="partial" else "failed",self.json(stats),run_id))
     def pending_chunks(self,model,dimension,limit=100):
         return self.db.execute("""SELECT c.source_id,c.notice_id,c.chunk_id,c.content_hash,c.body
         FROM crawl.chunks c LEFT JOIN crawl.embeddings e ON (e.source_id,e.notice_id,e.chunk_id,e.model,e.dimension)

@@ -231,6 +231,10 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
             except Exception as e:
                 row["attachments"][i]={**a,"parse_status":"failed","error":type(e).__name__}
                 store.fail(a["source_url"],e); stats["attachment_failures"]+=1
+                reason=f"HTTP_{e.status}" if isinstance(e,HTTPError) else type(e).__name__
+                reasons=stats.setdefault("attachment_error_types",{})
+                reasons[reason]=reasons.get(reason,0)+1
+                print(f"ATTACHMENT FAILED {reason}",flush=True)
                 if stop_error(e):raise
             a=row["attachments"][i]
             status=a["parse_status"]; ext=Path(a["filename"]).suffix.lower()
@@ -283,6 +287,13 @@ def run_backfill(args,fetch,store,stats):
             store.checkpoint_page(cat,page,signature)
         page,pass_no,dirty,done=store.backfill_state(cat)
         stats.setdefault("backfill",{})[cat]={"next_page":page,"pass":pass_no,"dirty":dirty,"done":done}
+def run_outcome(stats,exit_code=0,strict=False):
+    """A durably recorded attachment-only failure is partial, not a fatal batch."""
+    if exit_code or stats["notice_failures"]: return "failed",1
+    if stats["attachment_failures"]:
+        if strict or not sum(stats["notices"].values()): return "failed",1
+        return "partial",0
+    return "ok",0
 def run(args):
     fetch=Fetcher(args.delay)
     if args.store == "postgres" or (args.store=="auto" and os.getenv("DATABASE_URL")):
@@ -329,17 +340,18 @@ def run(args):
     except Exception as e:
         print(f"CRAWL STOPPED: {type(e).__name__}",flush=True);stats["fatal_error"]=type(e).__name__;exit_code=1
     finally:
-        stats.update(finished_at=now(),requests=fetch.requests)
+        outcome,exit_code=run_outcome(stats,exit_code,strict=bool(args.notice))
+        stats.update(finished_at=now(),requests=fetch.requests,outcome=outcome)
         try:
             if run_id is not None:
-                store.finish_run(run_id,stats,not (exit_code or stats["notice_failures"] or stats["attachment_failures"]))
+                store.finish_run(run_id,stats,outcome=="ok")
             if not args.no_export:
                 store.export(Path(args.output))
                 Path(args.report).parent.mkdir(parents=True,exist_ok=True)
                 Path(args.report).write_text(json.dumps(stats,ensure_ascii=False,indent=2),encoding="utf-8")
         finally: store.close()
         print(json.dumps(stats,ensure_ascii=False,indent=2),flush=True)
-    return exit_code or int(bool(stats["notice_failures"] or stats["attachment_failures"]))
+    return exit_code
 def main():
     ap=argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--store",choices=["auto","sqlite","postgres"],default="auto")
