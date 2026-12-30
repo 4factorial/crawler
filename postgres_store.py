@@ -197,7 +197,12 @@ class PostgresStore:
           OR a->>'parse_status'='deferred'
           OR (a->>'parse_status' IN ('unsupported','review_required')
               AND COALESCE(a->>'attachment_revision','')<>%s AND t.last_attempt IS NULL))
-        ORDER BY t.last_attempt NULLS FIRST,n.notice_id,a->>'source_url' LIMIT %s""",
+        ORDER BY CASE
+          WHEN a->>'parse_status'='failed' AND COALESCE(a->>'error','') NOT IN ('HTTP_404','HTTP_410','CURL_63') THEN 0
+          WHEN lower(regexp_replace(a->>'filename','^.*[.]','')) IN ('pdf','hwp','hwpx') AND a->>'parse_status'='review_required' THEN 1
+          WHEN a->>'parse_status' IN ('deferred','unsupported','review_required') THEN 2
+          ELSE 3 END,
+          t.last_attempt NULLS FIRST,n.notice_id,a->>'source_url' LIMIT %s""",
         (ATTACHMENT_REVISION,self.source_id,list(boards),sorted(SUPPORTED),ATTACHMENT_REVISION,limit)).fetchall()
     def record_attachment_attempt(self,notice_id,url,status):
         from parsers import ATTACHMENT_REVISION

@@ -1,5 +1,5 @@
 """Bounded document extraction. Extracted content is data, not instructions."""
-import io, re, struct, unicodedata, zipfile, zlib, subprocess
+import io, re, struct, unicodedata, zipfile, zlib, subprocess, time, sys, os, signal
 from defusedxml.ElementTree import fromstring
 import olefile
 import pdfplumber
@@ -11,7 +11,7 @@ MAX_TEXT = 2_000_000
 # Keep the existing global cache epoch: a new attachment capability must not
 # invalidate every previously collected notice. Targeted retries use this revision.
 PARSER_VERSION = "1.0.2"
-ATTACHMENT_REVISION = "2"
+ATTACHMENT_REVISION = "3"
 SUPPORTED = frozenset({"pdf","hwp","hwpx","xls","xlsx","jpg","jpeg","png","zip"})
 PRIVATE_HINT = re.compile(r"명단|합격자\s*발표|선발자\s*발표|미통과자|학번|주민등록번호|연락처|휴대전화|성명|생년월일|개인정보")
 MAX_CELLS = 50_000
@@ -218,8 +218,42 @@ def extract_hwpx(data):
             units.append({"section":name,"text":"\n".join(b for b in blocks if b),"tables":tables})
     return {"format":"hwpx","units":units,"warnings":warnings}
 
-def extract_pdf(data):
-    pages=[]; warnings=[]
+def _render_pdf_page_ocr(data, page_number):
+    # Executed only in an isolated worker. The parent kills the entire
+    # process group if the page rendering/encoding/OCR deadline expires.
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        page=pdf.pages[page_number-1]
+        dpi=min(180, int(72*(MAX_IMAGE_PIXELS/max(1,page.width*page.height))**0.5))
+        if dpi<72: raise ParseFailure("IMAGE_FORMAT_OR_SIZE")
+        buf=io.BytesIO()
+        image=page.to_image(resolution=dpi).original
+        try:
+            with image.convert("RGB") as rgb: rgb.save(buf,format="PNG")
+        finally:
+            image.close()
+        return ocr_png(buf.getvalue())
+
+def pdf_page_ocr(data, page_number, timeout):
+    if timeout<=0: raise ParseFailure("OCR_TIMEOUT")
+    deadline=time.monotonic()+timeout
+    # The production runtime is Linux. start_new_session isolates the worker
+    # and its Tesseract child; neither can survive a parent timeout.
+    proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--pdf-ocr-worker",str(page_number)],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
+    try:
+        output,_=proc.communicate(input=data,timeout=max(0,deadline-time.monotonic()))
+    except BaseException as exc:
+        try: os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        proc.communicate()
+        if isinstance(exc,subprocess.TimeoutExpired): raise ParseFailure("OCR_TIMEOUT") from None
+        raise
+    if proc.returncode: raise ParseFailure("OCR_FAILED")
+    if len(output)>MAX_TEXT*4: raise ParseFailure("TEXT_LIMIT")
+    return output.decode("utf-8","replace")
+
+def extract_pdf(data, *, recover=False):
+    pages=[]; warnings=[]; remaining_ocr=3; deadline=time.monotonic()+45
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         if len(pdf.pages)>MAX_PAGES: raise ValueError("PDF page limit exceeded")
         for i,page in enumerate(pdf.pages,1):
@@ -230,9 +264,20 @@ def extract_pdf(data):
                     rows=[[safe_text(c) for c in row] for row in table]
                     if rows: tables.append({"rows":rows})
             except Exception as e: warnings.append(f"page {i}: table detection failed ({type(e).__name__})")
-            if not text: warnings.append(f"page {i}: no text; OCR review required")
-            if page.images: warnings.append(f"page {i}: images present; visual/OCR review may be needed")
-            pages.append({"page":i,"text":text,"tables":tables,"needs_ocr_review":not bool(text)})
+            needs_review=not text or bool(page.images)
+            if needs_review:
+                warnings.append(f"page {i}: visual/OCR review required")
+                if recover and remaining_ocr and deadline-time.monotonic()>1:
+                    remaining_ocr-=1
+                    try:
+                        raw=pdf_page_ocr(data, i, min(20,deadline-time.monotonic()))
+                        if private_text(raw): return privacy_result("pdf")
+                        ocr=safe_text(raw)
+                        if ocr and not text: text=ocr
+                        elif ocr and ocr not in text: text += "\n[OCR; review required]\n"+ocr
+                    except Exception:
+                        warnings.append(f"page {i}: OCR unavailable or incomplete")
+            pages.append({"page":i,"text":text,"tables":tables,"needs_ocr_review":needs_review})
             page.close()
     return {"format":"pdf","units":pages,"warnings":warnings}
 
@@ -285,15 +330,18 @@ def extract_image(data,ext):
             raise ParseFailure("IMAGE_FORMAT_OR_SIZE")
         buf=io.BytesIO()
         im.convert("RGB").save(buf,format="PNG")
+    raw=ocr_png(buf.getvalue())
+    if private_text(raw): return privacy_result(ext)
+    return {"format":ext,"units":[{"section":"image","text":safe_text(raw)}],"warnings":["OCR accuracy requires review"]}
+
+def ocr_png(data, *, timeout=25):
     try:
         proc=subprocess.run(["tesseract","stdin","stdout","-l","kor+eng","--psm","6"],
-            input=buf.getvalue(),capture_output=True,timeout=25,check=False)
+            input=data,capture_output=True,timeout=timeout,check=False)
     except FileNotFoundError: raise ParseFailure("OCR_UNAVAILABLE") from None
     except subprocess.TimeoutExpired: raise ParseFailure("OCR_TIMEOUT") from None
     if proc.returncode: raise ParseFailure("OCR_FAILED")
-    raw=proc.stdout.decode("utf-8","replace")
-    if private_text(raw): return privacy_result(ext)
-    return {"format":ext,"units":[{"section":"image","text":safe_text(raw)}],"warnings":["OCR accuracy requires review"]}
+    return proc.stdout.decode("utf-8","replace")
 
 def extract_archive(data):
     units=[]; chars=0
@@ -322,14 +370,36 @@ def extract_archive(data):
             units.append({"section":f"member {i} ({ext})","text":result["text"]})
     return {"format":"zip","units":units,"warnings":warnings}
 
-def extract(data,filename):
+def actual_document_format(data, declared):
+    # Only recognize strong signatures for supported core documents. A generic
+    # ZIP or HTML error response is never treated as HWPX.
+    if declared not in ("hwp","hwpx","pdf"): return declared
+    if data.startswith(b"%PDF-"): return "pdf"
+    if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+        if declared=="hwp": return declared
+        try:
+            with olefile.OleFileIO(io.BytesIO(data)) as doc:
+                if doc.exists("FileHeader") and doc.openstream("FileHeader").read(32).startswith(b"HWP Document File"):
+                    return "hwp"
+        except Exception: pass
+    if data.startswith(b"PK"):
+        try:
+            with checked_zip(data,5000) as z:
+                if any(re.fullmatch(r"Contents/section\d+\.xml",i.filename,re.I) for i in z.infolist()):
+                    return "hwpx"
+        except ParseFailure: pass
+    return declared
+
+def extract(data,filename,*,recover=False):
     if len(data)>MAX_BYTES: raise ParseFailure("FILE_SIZE_LIMIT")
     ext=filename.rsplit(".",1)[-1].lower()
     if ext in SUPPORTED and private_text(filename): return privacy_result(ext)
+    declared=ext
+    ext=actual_document_format(data,ext)
     if ext=="pdf" and not data.startswith(b"%PDF-"): raise ParseFailure("INVALID_PDF_SIGNATURE")
     if ext in ("hwp","xls") and not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")): raise ParseFailure("INVALID_OLE_SIGNATURE")
     if ext in ("hwpx","xlsx","zip") and not data.startswith(b"PK"): raise ParseFailure("INVALID_ZIP_SIGNATURE")
-    fn={"pdf":extract_pdf,"hwp":extract_hwp,"hwpx":extract_hwpx,"xls":lambda d:extract_sheet(d,"xls"),
+    fn={"pdf":lambda d:extract_pdf(d,recover=recover),"hwp":extract_hwp,"hwpx":extract_hwpx,"xls":lambda d:extract_sheet(d,"xls"),
         "xlsx":lambda d:extract_sheet(d,"xlsx"),"jpg":lambda d:extract_image(d,"jpg"),
         "jpeg":lambda d:extract_image(d,"jpeg"),"png":lambda d:extract_image(d,"png"),"zip":extract_archive}.get(ext)
     if not fn: raise ParseFailure("UNSUPPORTED_FORMAT")
@@ -346,7 +416,24 @@ def extract(data,filename):
     if result.get("status")=="privacy_review": return result
     text="\n\n".join(u["text"] + ("\n"+ "\n".join(grid_text(t["rows"]) for t in u.get("tables",[])) if ext in ("pdf","hwp") and u.get("tables") else "") for u in result["units"])
     if len(text)>MAX_TEXT: raise ParseFailure("TEXT_LIMIT")
+    # Recovery and mismatched documents receive an additional conservative
+    # text privacy check. Never promote an OCR review to an automatic OK.
+    if (recover or ext!=declared) and private_text(text): return privacy_result(ext)
     result["text"]=text.strip()
+    if ext!=declared: result["declared_format"]=declared
     result["status"]="review_required" if result["warnings"] else "ok"
     if not result["text"]: result["status"]="review_required"; result["warnings"].append("empty extraction")
     return result
+
+if __name__ == "__main__":
+    # Internal bounded worker protocol (no file paths or text logged).
+    if len(sys.argv)!=3 or sys.argv[1]!="--pdf-ocr-worker": sys.exit(2)
+    try:
+        data=sys.stdin.buffer.read(MAX_BYTES+1)
+        page_number=int(sys.argv[2])
+        if len(data)>MAX_BYTES or not 1<=page_number<=MAX_PAGES: sys.exit(2)
+        result=_render_pdf_page_ocr(data,page_number)
+        if len(result)>MAX_TEXT: sys.exit(2)
+        sys.stdout.buffer.write(result.encode("utf-8"))
+    except Exception:
+        sys.exit(1)
