@@ -39,6 +39,35 @@ class Tests(unittest.TestCase):
         self.assertIn("신청서 제출",x["text"])
         self.assertEqual(x["units"][0]["tables"][0]["cells"][1]["col"],1)
         self.assertEqual(x["status"],"ok")
+    def test_mislabeled_hwp_recovers_hwpx(self):
+        result=extract(hwpx_fixture(),"안내.hwp",recover=True)
+        self.assertEqual(result["format"],"hwpx")
+        self.assertEqual(result["declared_format"],"hwp")
+        self.assertEqual(result["status"],"ok")
+        self.assertIn("신청 기간",result["text"])
+        with self.assertRaises(ValueError): extract(b"<html>not a document</html>","안내.hwp",recover=True)
+    def test_mislabeled_private_document_stays_blocked(self):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as z:
+            z.writestr("Contents/section0.xml","<sec><p><run><t>학번 성명</t></run></p></sec>")
+        result=extract(buf.getvalue(),"안내.hwp",recover=True)
+        self.assertEqual(result["status"],"privacy_review")
+        self.assertEqual(result["units"],[])
+    def test_pdf_recovery_ocr_is_bounded_and_review_only(self):
+        from parsers import extract_pdf
+        page=Mock(); page.extract_text.return_value=""; page.extract_tables.return_value=[]; page.images=[{}]
+        doc=Mock(); doc.pages=[page]*5
+        manager=Mock(); manager.__enter__=Mock(return_value=doc); manager.__exit__=Mock(return_value=False)
+        with patch("parsers.pdfplumber.open",return_value=manager), patch("parsers.pdf_page_ocr",return_value="가상 신청 안내") as ocr:
+            result=extract_pdf(b"synthetic",recover=True)
+            self.assertEqual(ocr.call_count,3)
+            self.assertIn("가상 신청 안내",result["units"][0]["text"])
+            self.assertTrue(result["units"][0]["needs_ocr_review"])
+            self.assertTrue(result["warnings"])
+        with patch("parsers.pdfplumber.open",return_value=manager), patch("parsers.pdf_page_ocr",return_value="학번 성명"):
+            result=extract_pdf(b"synthetic",recover=True)
+            self.assertEqual(result["status"],"privacy_review")
+            self.assertFalse(result["units"])
     def test_xlsx_sheet_and_privacy(self):
         from openpyxl import Workbook
         def make(rows):

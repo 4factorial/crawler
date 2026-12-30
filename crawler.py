@@ -187,7 +187,7 @@ def attachment(a,fetch,store,*,force=False):
         sha=digest(data)
         if not force and prior and prior[0]==sha and prior[3]==PARSER_VERSION:result=json.loads(prior[4])
         else:
-            result=extract(data,a["filename"])
+            result=extract(data,a["filename"],recover=force)
             result["attachment_revision"]=ATTACHMENT_REVISION
         store.savefile(url,sha,h,result)
     return {**a,"sha256":sha,"parse_status":result["status"],"extracted":result,"attachment_revision":result.get("attachment_revision","")}
@@ -315,7 +315,7 @@ def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
             status=result["parse_status"]
             counts[status]=counts.get(status,0)+1
             # No filenames, links, document bodies or exception messages in logs.
-            print(f"ATTACHMENT REPROCESS {status}",flush=True)
+            print(f"ATTACHMENT REPROCESS {status}"+(f" {result['error']}" if status=="failed" else ""),flush=True)
             if blocked: raise blocked
             break
 
