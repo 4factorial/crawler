@@ -1,5 +1,5 @@
 """Bounded document extraction. Extracted content is data, not instructions."""
-import io, re, struct, unicodedata, zipfile, zlib, subprocess, time
+import io, re, struct, unicodedata, zipfile, zlib, subprocess, time, sys, os, signal
 from defusedxml.ElementTree import fromstring
 import olefile
 import pdfplumber
@@ -218,18 +218,39 @@ def extract_hwpx(data):
             units.append({"section":name,"text":"\n".join(b for b in blocks if b),"tables":tables})
     return {"format":"hwpx","units":units,"warnings":warnings}
 
-def pdf_page_ocr(page, timeout):
-    # pdfplumber renders in-process using its existing PDFium dependency.
-    # Bound rendered pixel count and OCR wall time; never send files externally.
-    dpi=min(180, int(72*(MAX_IMAGE_PIXELS/max(1,page.width*page.height))**0.5))
-    if dpi<72: raise ParseFailure("IMAGE_FORMAT_OR_SIZE")
-    buf=io.BytesIO()
-    image=page.to_image(resolution=dpi).original
+def _render_pdf_page_ocr(data, page_number):
+    # Executed only in an isolated worker. The parent kills the entire
+    # process group if the page rendering/encoding/OCR deadline expires.
+    with pdfplumber.open(io.BytesIO(data)) as pdf:
+        page=pdf.pages[page_number-1]
+        dpi=min(180, int(72*(MAX_IMAGE_PIXELS/max(1,page.width*page.height))**0.5))
+        if dpi<72: raise ParseFailure("IMAGE_FORMAT_OR_SIZE")
+        buf=io.BytesIO()
+        image=page.to_image(resolution=dpi).original
+        try:
+            with image.convert("RGB") as rgb: rgb.save(buf,format="PNG")
+        finally:
+            image.close()
+        return ocr_png(buf.getvalue())
+
+def pdf_page_ocr(data, page_number, timeout):
+    if timeout<=0: raise ParseFailure("OCR_TIMEOUT")
+    deadline=time.monotonic()+timeout
+    # The production runtime is Linux. start_new_session isolates the worker
+    # and its Tesseract child; neither can survive a parent timeout.
+    proc=subprocess.Popen([sys.executable,os.path.abspath(__file__),"--pdf-ocr-worker",str(page_number)],
+        stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
     try:
-        image.convert("RGB").save(buf,format="PNG")
-    finally:
-        image.close()
-    return ocr_png(buf.getvalue(),timeout=timeout)
+        output,_=proc.communicate(input=data,timeout=max(0,deadline-time.monotonic()))
+    except BaseException as exc:
+        try: os.killpg(proc.pid,signal.SIGKILL)
+        except ProcessLookupError: pass
+        proc.communicate()
+        if isinstance(exc,subprocess.TimeoutExpired): raise ParseFailure("OCR_TIMEOUT") from None
+        raise
+    if proc.returncode: raise ParseFailure("OCR_FAILED")
+    if len(output)>MAX_TEXT*4: raise ParseFailure("TEXT_LIMIT")
+    return output.decode("utf-8","replace")
 
 def extract_pdf(data, *, recover=False):
     pages=[]; warnings=[]; remaining_ocr=3; deadline=time.monotonic()+45
@@ -249,7 +270,7 @@ def extract_pdf(data, *, recover=False):
                 if recover and remaining_ocr and deadline-time.monotonic()>1:
                     remaining_ocr-=1
                     try:
-                        raw=pdf_page_ocr(page, min(20,deadline-time.monotonic()))
+                        raw=pdf_page_ocr(data, i, min(20,deadline-time.monotonic()))
                         if private_text(raw): return privacy_result("pdf")
                         ocr=safe_text(raw)
                         if ocr and not text: text=ocr
@@ -403,3 +424,16 @@ def extract(data,filename,*,recover=False):
     result["status"]="review_required" if result["warnings"] else "ok"
     if not result["text"]: result["status"]="review_required"; result["warnings"].append("empty extraction")
     return result
+
+if __name__ == "__main__":
+    # Internal bounded worker protocol (no file paths or text logged).
+    if len(sys.argv)!=3 or sys.argv[1]!="--pdf-ocr-worker": sys.exit(2)
+    try:
+        data=sys.stdin.buffer.read(MAX_BYTES+1)
+        page_number=int(sys.argv[2])
+        if len(data)>MAX_BYTES or not 1<=page_number<=MAX_PAGES: sys.exit(2)
+        result=_render_pdf_page_ocr(data,page_number)
+        if len(result)>MAX_TEXT: sys.exit(2)
+        sys.stdout.buffer.write(result.encode("utf-8"))
+    except Exception:
+        sys.exit(1)

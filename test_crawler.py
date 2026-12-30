@@ -68,6 +68,25 @@ class Tests(unittest.TestCase):
             result=extract_pdf(b"synthetic",recover=True)
             self.assertEqual(result["status"],"privacy_review")
             self.assertFalse(result["units"])
+    def test_pdf_worker_timeout_kills_process_group(self):
+        import subprocess, signal
+        from parsers import pdf_page_ocr, ParseFailure
+        proc=Mock(pid=12345)
+        proc.communicate.side_effect=[subprocess.TimeoutExpired("worker",0.01),(b"",None)]
+        with patch("parsers.subprocess.Popen",return_value=proc) as spawn, patch("parsers.os.killpg") as kill:
+            with self.assertRaisesRegex(ParseFailure,"OCR_TIMEOUT"):
+                pdf_page_ocr(b"synthetic",1,0.01)
+            self.assertTrue(spawn.call_args.kwargs["start_new_session"])
+            kill.assert_called_once_with(12345,signal.SIGKILL)
+            self.assertEqual(proc.communicate.call_count,2)
+    def test_pdf_worker_success_returns_ocr(self):
+        from parsers import pdf_page_ocr
+        proc=Mock(returncode=0)
+        proc.communicate.return_value=("가상 신청 안내".encode(),None)
+        with patch("parsers.subprocess.Popen",return_value=proc):
+            self.assertEqual(pdf_page_ocr(b"synthetic",1,1),"가상 신청 안내")
+            self.assertEqual(proc.communicate.call_args.kwargs["input"],b"synthetic")
+            self.assertLessEqual(proc.communicate.call_args.kwargs["timeout"],1)
     def test_xlsx_sheet_and_privacy(self):
         from openpyxl import Workbook
         def make(rows):
