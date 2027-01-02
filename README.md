@@ -179,3 +179,29 @@ SELECT count(*) FROM crawl.chunks WHERE source_id='kau-main';
   `CRAWLER_ATTACHMENT_RETRY_LIMIT=0` temporarily. After historical scan
   finishes, continue incremental crawls and optionally raise the limit
   cautiously. Review required files are not automatically promoted to search.
+
+
+### v3.3: bounded recovery and aggregate inventory
+
+- Keep `PARSER_VERSION=1.0.2` and existing backfill checkpoints. Attachment
+  revision 4 gives existing failed files a new bounded retry budget, without
+  reprocessing successful files or already-reviewed revision-3 files.
+- Detect actual PDF, HWP, HWPX, XLS and XLSX containers across mismatched
+  document extensions; reject ambiguous containers and HTML error pages.
+- A 404/410 attachment may check only its own public notice's link metadata:
+  retry a unique changed link with the identical filename on a permitted KAU
+  HTTPS host. Never guess paths, bypass robots or overwrite successful siblings.
+- ZIP directory inspection accepts at most 200 members, keeps the same 80 MiB
+  expanded-size cap, rejects encrypted archives, and extracts at most 12
+  supported members in memory. Review/privacy controls still apply.
+- Each normal scheduled PostgreSQL run adds an `inventory` object to its
+  existing run report. This is a bounded read-only snapshot grouped by board,
+  with notice counts, attachment status counts, nonempty-text counts and
+  notices with searchable chunks. No document content, filenames, URLs or
+  identifiers are logged. If the snapshot fails, the crawl outcome is unchanged.
+- Strict extraction rate = `ok_with_text / total` for all stored attachment
+  entries. Review-only text is separately counted (`review_with_text`), not
+  considered searchable success. Privacy, deferred, unsupported and failed
+  entries remain in the denominator; no-count case is N/A.
+- A permanent missing, encrypted, damaged or privacy-restricted original may
+  remain unavailable; no claim of complete recovery is made.

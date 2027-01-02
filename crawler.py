@@ -293,9 +293,35 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
             store.mark_unavailable(row["id"])
         store.fail(row["id"],e);stats["notice_failures"]+=1;print(f"{row['id']} FAILED {type(e).__name__}",flush=True)
         if stop_error(e):raise
+def recover_attachment(meta,row,fetch,store):
+    """Retry a stored file; on 404/410 only, check the same public notice for
+    a unique replacement link with an identical filename. No guessed URLs,
+    extra notice ingestion, private filename processing or sibling changes."""
+    try:
+        return attachment(meta,fetch,store,force=True)
+    except HTTPError as original:
+        if original.status not in (404,410) or private_text(meta["filename"]): raise
+        if not row.get("source_url") or PERSONAL_LIST.search(row.get("title","")): raise
+        # Parse only the public attachment link metadata, not notice text.
+        _,_,html=fetch.get(valid_url(row["source_url"]))
+        article=BeautifulSoup(html,"html.parser").select_one("#sub_article .view")
+        if article is None: raise original
+        heading=article.select_one(".view_header h4")
+        if heading and PERSONAL_LIST.search(heading.get_text(" ",strip=True)): raise original
+        matches=[]
+        for link in article.select(".attatch a[href]"):
+            url=urljoin(row["source_url"],link["href"])
+            name=(link.get("download") or link.get_text(strip=True) or urlsplit(url).path.rsplit("/",1)[-1]).strip()
+            if name==meta["filename"]: matches.append(url)
+        if len(matches)!=1 or matches[0]==meta["source_url"]: raise original
+        if any(a.get("source_url")==matches[0] for a in row.get("attachments",[])): raise original
+        try: url=valid_url(matches[0])
+        except ValueError: raise original
+        return attachment({**meta,"source_url":url},fetch,store,force=True)
+
 def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
-    """Only target stored attachment metadata. Never fetch the notice itself,
-    alter checkpoints or touch successful siblings in this path."""
+    """Only target stored attachments. A missing file may check its public
+    notice for a replacement link; never alter checkpoints or successful siblings."""
     if not limit or not hasattr(store,"attachment_candidates"): return
     end=time.monotonic()+budget_seconds
     for notice_id,url in store.attachment_candidates(limit,boards):
@@ -309,8 +335,9 @@ def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
             meta={k:a[k] for k in ("filename","source_url")}
             blocked=None
             try:
-                result=attachment(meta,fetch,store,force=True)
+                result=recover_attachment(meta,row,fetch,store)
                 store.clearfailure(url)
+                if result["source_url"]!=url: store.clearfailure(result["source_url"])
             except Exception as e:
                 reason=attachment_error(e)
                 result={**meta,"parse_status":"failed","error":reason,"attachment_revision":ATTACHMENT_REVISION}
@@ -450,6 +477,11 @@ def run(args):
         stats.update(finished_at=now(),requests=fetch.requests,outcome=outcome)
         try:
             if run_id is not None:
+                try:
+                    stats["inventory"]=store.inventory_counts()
+                except Exception as exc:
+                    # Telemetry failure must not fail or undo a successful crawl.
+                    stats["inventory_error"]=type(exc).__name__
                 store.finish_run(run_id,stats,outcome=="ok")
             if not args.no_export:
                 store.export(Path(args.output))
@@ -493,3 +525,4 @@ def main():
         print(f"CRAWLER FAILED: {type(e).__name__}",flush=True)
         return 1
 if __name__=="__main__":raise SystemExit(main())
+

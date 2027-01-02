@@ -140,6 +140,23 @@ class DatabaseTests(unittest.TestCase):
         self.db.db.execute("UPDATE crawl.attachment_attempts SET last_attempt=now()-interval '2 days' WHERE source_id=%s",(self.source,))
         self.assertNotIn((row["id"],base+"retry.pdf"),self.db.attachment_candidates(10,["general"]))
         self.assertEqual(self.db.backfill_state("general"),(2,1,False,False))
+    def test_inventory_counts_aggregate_without_checkpoint_change(self):
+        row=fixture()
+        row["attachments"][0]["extracted"]["text"]="가상 첨부 내용"
+        row["attachments"] += [{"source_url":"https://www.kau.ac.kr/file.hwp","parse_status":"failed"},
+            {"source_url":"https://www.kau.ac.kr/file.xlsx","parse_status":"review_required","extracted":{"text":"가상 일정"}}]
+        row["status"]="review_required"
+        self.db.save(row)
+        self.db.checkpoint_page("general",1,"synthetic")
+        before=self.db.backfill_state("general")
+        counts=self.db.inventory_counts()
+        self.assertEqual(counts["notices"]["general"]["total"],1)
+        self.assertEqual(counts["attachments"]["general"]["total"],3)
+        self.assertEqual(counts["attachments"]["general"]["ok_with_text"],1)
+        self.assertEqual(counts["attachments"]["general"]["review_with_text"],1)
+        self.assertEqual(counts["attachments"]["general"]["failed"],1)
+        self.assertEqual(counts["notices"]["academic"]["total"],0)
+        self.assertEqual(self.db.backfill_state("general"),before)
     def test_legacy_attachment_failure_retired_before_save(self):
         row=fixture(); row["attachments"][0]["parse_status"]="failed"
         self.db.save(row)
@@ -169,3 +186,4 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.db.pending_notices(5),[])
 
 if __name__=="__main__":unittest.main()
+
