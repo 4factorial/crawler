@@ -227,3 +227,24 @@ SELECT count(*) FROM crawl.chunks WHERE source_id='kau-main';
 - Run reports expose `chunk_refresh.scanned/chunks_added/done` and
   `inventory.notices_with_body_chunks` / `review_notices_with_chunks` counts
   to verify rollout without querying individual records.
+
+
+### v3.4: attachment signature and stale-link recovery
+
+- Attachment revision 5 starts a bounded retry budget for failed files while
+  keeping the global parser version, successful files, existing revision-3/4
+  review results, DB schema and backfill checkpoints. Newly supported DOCX
+  files are eligible for the existing queue.
+- Detect supported document and image bytes across mislabeled extensions;
+  DOCX main-body text, images/OCR and recovered ZIP archives remain review-only.
+  Nested archives and ambiguous containers are not recursively extracted.
+  Legacy HWP v3, HTML/error responses, protected, oversized and unknown files
+  are not coerced into searchable text or given larger resource limits.
+- Missing or invalid-signature downloads may look up a unique changed
+  same-filename link on the original public notice, using the same HTTPS/robots
+  policies. No guessed links. Failed review retries retain their prior
+  review-only text and retain the same three-attempt/cooldown budget; a same-byte
+  empty retry (including a changed link) does not replace the file cache.
+- Monitor sanitized error codes and `attachment_reprocessed` in scheduled runs;
+  actual recovery depends on the source files. No guarantee of recovery for
+  removed, damaged, protected, legacy or over-limit documents.

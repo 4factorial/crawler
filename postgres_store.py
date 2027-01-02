@@ -215,13 +215,16 @@ class PostgresStore:
         AND n.status NOT IN ('privacy_review','unavailable')
         AND a->>'source_url' IS NOT NULL
         AND lower(regexp_replace(a->>'filename','^.*[.]',''))=ANY(%s::text[])
-        AND ((a->>'parse_status'='failed' AND COALESCE(t.attempts,0)<3
+        AND (((a->>'parse_status'='failed' OR (a->>'parse_status'='review_required' AND COALESCE(a->>'recovery_error','')<>''))
+              AND COALESCE(t.attempts,0)<3
               AND (t.last_attempt IS NULL OR t.last_attempt<now()-interval '24 hours'))
           OR a->>'parse_status'='deferred'
           OR (a->>'parse_status' IN ('unsupported','review_required')
-              AND COALESCE(a->>'attachment_revision','') NOT IN (%s,'3') AND t.last_attempt IS NULL))
+              AND (COALESCE(a->>'attachment_revision','') NOT IN (%s,'3','4')
+                   OR (a->>'parse_status'='unsupported' AND COALESCE(a->>'attachment_revision','') IN ('3','4') AND lower(regexp_replace(a->>'filename','^.*[.]',''))='docx'))
+              AND t.last_attempt IS NULL))
         ORDER BY CASE
-          WHEN a->>'parse_status'='failed' AND COALESCE(a->>'error','') NOT IN ('HTTP_404','HTTP_410','CURL_63') THEN 0
+          WHEN (a->>'parse_status'='failed' OR (a->>'parse_status'='review_required' AND COALESCE(a->>'recovery_error','')<>'')) AND COALESCE(a->>'error',a->>'recovery_error','') NOT IN ('HTTP_404','HTTP_410','CURL_63') THEN 0
           WHEN lower(regexp_replace(a->>'filename','^.*[.]','')) IN ('pdf','hwp','hwpx') AND a->>'parse_status'='review_required' THEN 1
           WHEN a->>'parse_status' IN ('deferred','unsupported','review_required') THEN 2
           ELSE 3 END,

@@ -184,7 +184,7 @@ class Store:
                 f.write(payload+"\n")
         os.replace(temp,out)
     def close(self):self.db.close()
-def attachment(a,fetch,store,*,force=False):
+def attachment(a,fetch,store,*,force=False,previous=None):
     ext=Path(a["filename"]).suffix.lower()
     if private_text(a["filename"]):return {**a,"parse_status":"privacy_review","attachment_revision":ATTACHMENT_REVISION}
     if ext not in EXTENSIONS: return {**a,"parse_status":"unsupported"}
@@ -202,6 +202,11 @@ def attachment(a,fetch,store,*,force=False):
         else:
             result=extract(data,a["filename"],recover=force)
             result["attachment_revision"]=ATTACHMENT_REVISION
+        if (force and previous and previous.get("sha256")==sha
+                and previous.get("parse_status")=="review_required"
+                and previous.get("extracted",{}).get("text")
+                and result["status"]=="review_required" and not result.get("text")):
+            raise ParseFailure("RECOVERY_EMPTY_EXTRACTION")
         store.savefile(url,sha,h,result)
     return {**a,"sha256":sha,"parse_status":result["status"],"extracted":result,"attachment_revision":result.get("attachment_revision","")}
 def list_hash(row):
@@ -293,21 +298,24 @@ def ingest(row,fetch,store,stats,*,recheck_minutes=0,backfill=False):
             store.mark_unavailable(row["id"])
         store.fail(row["id"],e);stats["notice_failures"]+=1;print(f"{row['id']} FAILED {type(e).__name__}",flush=True)
         if stop_error(e):raise
-def recover_attachment(meta,row,fetch,store):
-    """Retry a stored file; on 404/410 only, check the same public notice for
+def recover_attachment(meta,row,fetch,store,*,previous=None):
+    """Retry a stored file; on missing/invalid download, check the same public notice for
     a unique replacement link with an identical filename. No guessed URLs,
     extra notice ingestion, private filename processing or sibling changes."""
     try:
-        return attachment(meta,fetch,store,force=True)
-    except HTTPError as original:
-        if original.status not in (404,410) or private_text(meta["filename"]): raise
-        if not row.get("source_url") or PERSONAL_LIST.search(row.get("title","")): raise
+        return attachment(meta,fetch,store,force=True,previous=previous)
+    except (HTTPError,ParseFailure) as original:
+        can_refresh=(isinstance(original,HTTPError) and original.status in (404,410)
+                     or isinstance(original,ParseFailure) and original.code in
+                     ("HTML_RESPONSE","INVALID_OLE_SIGNATURE","INVALID_PDF_SIGNATURE","INVALID_ZIP_SIGNATURE","INVALID_ZIP"))
+        if not can_refresh or private_text(meta["filename"]): raise
+        if not row.get("source_url") or private_text(row.get("title","")): raise
         # Parse only the public attachment link metadata, not notice text.
         _,_,html=fetch.get(valid_url(row["source_url"]))
         article=BeautifulSoup(html,"html.parser").select_one("#sub_article .view")
         if article is None: raise original
         heading=article.select_one(".view_header h4")
-        if heading and PERSONAL_LIST.search(heading.get_text(" ",strip=True)): raise original
+        if heading and private_text(heading.get_text(" ",strip=True)): raise original
         matches=[]
         for link in article.select(".attatch a[href]"):
             url=urljoin(row["source_url"],link["href"])
@@ -317,7 +325,7 @@ def recover_attachment(meta,row,fetch,store):
         if any(a.get("source_url")==matches[0] for a in row.get("attachments",[])): raise original
         try: url=valid_url(matches[0])
         except ValueError: raise original
-        return attachment({**meta,"source_url":url},fetch,store,force=True)
+        return attachment({**meta,"source_url":url},fetch,store,force=True,previous=previous)
 
 def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
     """Only target stored attachments. A missing file may check its public
@@ -331,16 +339,22 @@ def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
         for i,a in enumerate(row.get("attachments",[])):
             if a["source_url"]!=url or a["parse_status"] not in ("failed","unsupported","review_required","deferred"): continue
             if Path(a["filename"]).suffix.lower() not in EXTENSIONS: continue
-            if a["parse_status"] not in ("failed","deferred") and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
+            retrying_review=a["parse_status"]=="review_required" and bool(a.get("recovery_error"))
+            if a["parse_status"] not in ("failed","deferred") and not retrying_review and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
             meta={k:a[k] for k in ("filename","source_url")}
             blocked=None
             try:
-                result=recover_attachment(meta,row,fetch,store)
+                result=recover_attachment(meta,row,fetch,store,previous=a)
                 store.clearfailure(url)
                 if result["source_url"]!=url: store.clearfailure(result["source_url"])
             except Exception as e:
                 reason=attachment_error(e)
-                result={**meta,"parse_status":"failed","error":reason,"attachment_revision":ATTACHMENT_REVISION}
+                # Do not discard earlier review-only extraction merely because
+                # a later download/parse failed. It remains non-searchable.
+                if a["parse_status"]=="review_required" and a.get("extracted",{}).get("text"):
+                    result={**a,"recovery_error":reason}
+                else:
+                    result={**meta,"parse_status":"failed","error":reason,"attachment_revision":ATTACHMENT_REVISION}
                 store.fail(url,e)
                 stats["attachment_failures"]+=1
                 reasons=stats.setdefault("attachment_error_types",{})
@@ -350,12 +364,12 @@ def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
             row["attachments"][i]=result
             row["status"]="review_required" if not row.get("content") or row.get("image_count") or any(x["parse_status"]!="ok" for x in row["attachments"]) else "ok"
             store.save(row)
-            store.record_attachment_attempt(notice_id,url,result["parse_status"])
+            status="failed" if "recovery_error" in result else result["parse_status"]
+            store.record_attachment_attempt(notice_id,url,status)
             counts=stats.setdefault("attachment_reprocessed",{})
-            status=result["parse_status"]
             counts[status]=counts.get(status,0)+1
             # No filenames, links, document bodies or exception messages in logs.
-            print(f"ATTACHMENT REPROCESS {status}"+(f" {result['error']}" if status=="failed" else ""),flush=True)
+            print(f"ATTACHMENT REPROCESS {status}"+(f" {result.get('recovery_error',result.get('error'))}" if status=="failed" else ""),flush=True)
             if blocked: raise blocked
             break
 
