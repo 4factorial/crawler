@@ -182,6 +182,66 @@ class Tests(unittest.TestCase):
         store.checkpoint_page.assert_not_called()
         store.record_detail.assert_not_called()
         store.record_attachment_attempt.assert_called_once_with("general:1",url,"ok")
+    def test_mislabeled_xlsx_and_hwp_spreadsheet_recovery(self):
+        from openpyxl import Workbook
+        wb=Workbook(); wb.active.append(["신청 기간","가상 일정"])
+        buf=io.BytesIO(); wb.save(buf); wb.close()
+        for filename in ("안내.xls","안내.hwp"):
+            result=extract(buf.getvalue(),filename,recover=True)
+            self.assertEqual(result["format"],"xlsx")
+            self.assertEqual(result["status"],"review_required")
+            self.assertIn("신청 기간",result["text"])
+        result=extract(hwpx_fixture(),"안내.xls",recover=True)
+        self.assertEqual(result["format"],"hwpx")
+        self.assertEqual(result["status"],"ok")
+    def test_html_error_classified_without_content(self):
+        from parsers import ParseFailure
+        with self.assertRaisesRegex(ParseFailure,"HTML_RESPONSE"):
+            extract(b"<!doctype html><html>unavailable</html>","안내.hwp",recover=True)
+    def test_zip_larger_directory_keeps_bounded_review(self):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as z:
+            for i in range(15): z.writestr(f"file{i}.hwpx",hwpx_fixture())
+        result=extract(buf.getvalue(),"안내.zip",recover=True)
+        self.assertEqual(len(result["units"]),12)
+        self.assertEqual(result["status"],"review_required")
+        self.assertIn("archive member extraction budget reached",result["warnings"])
+    def test_zip_privacy_after_member_budget(self):
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,"w") as z:
+            for i in range(13): z.writestr(f"file{i}.hwpx",hwpx_fixture())
+            z.writestr("명단.hwpx",hwpx_fixture())
+        self.assertEqual(extract(buf.getvalue(),"안내.zip",recover=True)["status"],"privacy_review")
+    def test_missing_attachment_uses_only_unique_public_replacement(self):
+        from crawler import recover_attachment
+        old="https://www.kau.ac.kr/upfile/old.hwp"; new="https://www.kau.ac.kr/upfile/new.hwp"
+        notice="https://www.kau.ac.kr/kaulife/notice.php?mode=read"
+        meta={"filename":"테스트 안내.hwp","source_url":old}
+        row={"source_url":notice,"title":"가상 공지","attachments":[meta]}
+        html=DETAIL.replace("../upfile/2099/01/01/example.hwp",new)
+        fetch=Mock(); store=Mock(); store.file.return_value=None
+        fetch.get.side_effect=[HTTPError(404),(200,{},html),(200,{},hwpx_fixture())]
+        result=recover_attachment(meta,row,fetch,store)
+        self.assertEqual(result["source_url"],new)
+        self.assertEqual(result["parse_status"],"ok")
+        self.assertEqual([c.args[0] for c in fetch.get.call_args_list],[old,notice,new])
+        for bad in (html.replace(new,"https://example.com/new.hwp"),html.replace("</li>",f'<a href="{new}" download="테스트 안내.hwp">중복</a></li>')):
+            fetch.reset_mock(); fetch.get.side_effect=[HTTPError(404),(200,{},bad)]
+            with self.assertRaises(HTTPError): recover_attachment(meta,row,fetch,store)
+            self.assertEqual(fetch.get.call_count,2)
+    def test_404_recovery_preserves_successful_sibling(self):
+        from crawler import retry_attachments
+        old="https://www.kau.ac.kr/upfile/old.hwp"; new="https://www.kau.ac.kr/upfile/new.hwp"
+        good={"filename":"good.pdf","source_url":"https://www.kau.ac.kr/good.pdf","parse_status":"ok"}
+        row={"id":"general:1","source_url":canonical("general","1"),"title":"안내","content":"가상 공지","status":"review_required","attachments":[dict(good),{"filename":"테스트 안내.hwp","source_url":old,"parse_status":"failed"}]}
+        store=Mock(); store.get.return_value=row; store.file.return_value=None
+        store.attachment_candidates.return_value=[("general:1",old)]
+        fetch=Mock(); fetch.get.side_effect=[HTTPError(404),(200,{},DETAIL.replace("../upfile/2099/01/01/example.hwp",new)),(200,{},hwpx_fixture())]
+        retry_attachments(store,fetch,{"attachment_failures":0},2,["general"])
+        self.assertEqual(row["attachments"][0],good)
+        self.assertEqual(row["attachments"][1]["source_url"],new)
+        store.checkpoint_page.assert_not_called()
+        store.record_detail.assert_not_called()
     def test_invalid_documents(self):
         for name in ("bad.pdf","bad.hwp","bad.hwpx"):
             with self.subTest(name=name),self.assertRaises(ValueError):extract(b"<html>error</html>",name)
@@ -333,3 +393,4 @@ class Tests(unittest.TestCase):
         f=Fetcher();f._one=Mock(return_value=(200,{},b"User-agent: *\nDisallow: /kaulife/"))
         with self.assertRaises(PermissionError):f.get("https://www.kau.ac.kr/kaulife/notice.php")
 if __name__=="__main__":unittest.main()
+
