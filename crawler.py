@@ -470,6 +470,13 @@ def run(args):
                     ingest({"id":token,"notice_id":seq,"category":cat,"source_url":canonical(cat,seq),"title":"","published_at":None,"department":None},fetch,store,stats)
         if not args.notice and time.monotonic()-started<20*60:
             retry_attachments(store,fetch,stats,args.attachment_retry_limit,args.board)
+        if not args.notice and time.monotonic()-started<20*60 and hasattr(store,"refresh_review_chunks"):
+            try:
+                stats["chunk_refresh"]=store.refresh_review_chunks()
+            except Exception as exc:
+                # No checkpoint or notice mutation by this derived-data pass.
+                # Previously committed rows stay durable; resume on the next run.
+                stats["chunk_refresh_error"]=type(exc).__name__
     except Exception as e:
         print(f"CRAWL STOPPED: {type(e).__name__}",flush=True);stats["fatal_error"]=type(e).__name__;exit_code=1
     finally:
@@ -525,4 +532,5 @@ def main():
         print(f"CRAWLER FAILED: {type(e).__name__}",flush=True)
         return 1
 if __name__=="__main__":raise SystemExit(main())
+
 
