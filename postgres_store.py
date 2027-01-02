@@ -196,7 +196,7 @@ class PostgresStore:
               AND (t.last_attempt IS NULL OR t.last_attempt<now()-interval '24 hours'))
           OR a->>'parse_status'='deferred'
           OR (a->>'parse_status' IN ('unsupported','review_required')
-              AND COALESCE(a->>'attachment_revision','')<>%s AND t.last_attempt IS NULL))
+              AND COALESCE(a->>'attachment_revision','') NOT IN (%s,'3') AND t.last_attempt IS NULL))
         ORDER BY CASE
           WHEN a->>'parse_status'='failed' AND COALESCE(a->>'error','') NOT IN ('HTTP_404','HTTP_410','CURL_63') THEN 0
           WHEN lower(regexp_replace(a->>'filename','^.*[.]','')) IN ('pdf','hwp','hwpx') AND a->>'parse_status'='review_required' THEN 1
@@ -310,6 +310,43 @@ class PostgresStore:
             cur.execute("SELECT payload FROM crawl.notices ORDER BY source_id,notice_id")
             for (payload,) in cur: f.write(json.dumps(payload,ensure_ascii=False)+"\n")
         temp.replace(out)
+    def inventory_counts(self):
+        """Read-only aggregate snapshot; no title, filename, URL or body returned."""
+        with self.db.transaction():
+            self.db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            self.db.execute("SET LOCAL statement_timeout = '10s'")
+            notices=self.db.execute("""SELECT category, count(*),
+                count(*) FILTER (WHERE status='ok'),
+                count(*) FILTER (WHERE status='review_required'),
+                count(*) FILTER (WHERE status='privacy_review'),
+                count(*) FILTER (WHERE status='unavailable')
+                FROM crawl.notices WHERE source_id=%s AND category IN ('general','academic')
+                GROUP BY category""",(self.source_id,)).fetchall()
+            attachments=self.db.execute("""SELECT n.category, count(*),
+                count(*) FILTER (WHERE a->>'parse_status'='ok'),
+                count(*) FILTER (WHERE a->>'parse_status'='ok' AND btrim(COALESCE(a#>>'{extracted,text}',''))<>''),
+                count(*) FILTER (WHERE a->>'parse_status'='review_required'),
+                count(*) FILTER (WHERE a->>'parse_status'='review_required' AND btrim(COALESCE(a#>>'{extracted,text}',''))<>''),
+                count(*) FILTER (WHERE a->>'parse_status'='failed'),
+                count(*) FILTER (WHERE a->>'parse_status'='deferred'),
+                count(*) FILTER (WHERE a->>'parse_status'='unsupported'),
+                count(*) FILTER (WHERE a->>'parse_status'='privacy_review')
+                FROM crawl.notices n
+                CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.payload->'attachments','[]'::jsonb)) a
+                WHERE n.source_id=%s AND n.category IN ('general','academic') GROUP BY n.category""",(self.source_id,)).fetchall()
+            indexed=self.db.execute("""SELECT n.category,count(DISTINCT n.notice_id)
+                FROM crawl.notices n JOIN crawl.chunks c USING(source_id,notice_id)
+                WHERE n.source_id=%s AND n.category IN ('general','academic') GROUP BY n.category""",(self.source_id,)).fetchall()
+        notice_keys=("total","ok","review_required","privacy_review","unavailable")
+        attachment_keys=("total","ok","ok_with_text","review_required","review_with_text","failed","deferred","unsupported","privacy_review")
+        result={"notices":{b:dict.fromkeys(notice_keys,0) for b in ("general","academic")},
+                "attachments":{b:dict.fromkeys(attachment_keys,0) for b in ("general","academic")},
+                "notices_with_chunks":dict.fromkeys(("general","academic"),0)}
+        for board,*counts in notices: result["notices"][board]=dict(zip(notice_keys,counts))
+        for board,*counts in attachments: result["attachments"][board]=dict(zip(attachment_keys,counts))
+        for board,count in indexed: result["notices_with_chunks"][board]=count
+        return result
+
     def start_run(self):
         self.db.execute("UPDATE crawl.runs SET status='interrupted',finished_at=now() WHERE source_id=%s AND status='running'",(self.source_id,))
         return self.db.execute("INSERT INTO crawl.runs(source_id) VALUES(%s) RETURNING run_id",(self.source_id,)).fetchone()[0]
@@ -340,3 +377,4 @@ class PostgresStore:
         WHERE e.model=%s AND e.dimension=%s AND e.content_hash=c.content_hash
         ORDER BY e.embedding <=> %s::vector LIMIT %s""",(literal,model,len(values),literal,limit)).fetchall()
     def close(self): self.db.close()
+
