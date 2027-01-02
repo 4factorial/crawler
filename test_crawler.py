@@ -242,6 +242,102 @@ class Tests(unittest.TestCase):
         self.assertEqual(row["attachments"][1]["source_url"],new)
         store.checkpoint_page.assert_not_called()
         store.record_detail.assert_not_called()
+    def test_recovery_detects_image_and_pdf_signatures(self):
+        from parsers import PNG_MAGIC
+        with patch("parsers.extract_image",return_value={"format":"png","units":[{"text":"가상 안내"}],"warnings":["OCR review"]}) as parser:
+            result=extract(PNG_MAGIC+b"fixture","안내.hwp",recover=True)
+            self.assertEqual(result["format"],"png")
+            self.assertEqual(result["status"],"review_required")
+            parser.assert_called_once()
+        with patch("parsers.extract_pdf",return_value={"format":"pdf","units":[{"text":"가상 안내"}],"warnings":[]}) as parser:
+            result=extract(b" \r\n%PDF-1.4","안내.hwp",recover=True)
+            self.assertEqual(result["format"],"pdf")
+            parser.assert_called_once()
+    def test_recovery_html_legacy_or_unknown_are_never_indexed(self):
+        from parsers import ParseFailure
+        for data,code in ((b"<!--error--><script>bad</script>","HTML_RESPONSE"),
+                          ("<html>error</html>".encode("utf-16"),"HTML_RESPONSE"),
+                          (b"HWP Document File V3.00"+bytes(32),"LEGACY_HWP_UNSUPPORTED"),
+                          (b"random %PDF-1.4","INVALID_OLE_SIGNATURE")):
+            with self.subTest(code=code),self.assertRaisesRegex(ParseFailure,code):
+                extract(data,"안내.hwp",recover=True)
+    def test_mislabeled_archive_and_nested_archive_safety(self):
+        def archive(name,data):
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,"w") as z: z.writestr(name,data)
+            return buf.getvalue()
+        plain=archive("notice.hwpx",hwpx_fixture())
+        result=extract(plain,"안내.hwp",recover=True)
+        self.assertEqual(result["format"],"zip")
+        self.assertEqual(result["status"],"review_required")
+        self.assertIn("신청",result["text"])
+        nested=extract(archive("nested.hwp",plain),"outer.zip",recover=True)
+        self.assertEqual(nested["text"],"")
+        self.assertEqual(nested["status"],"review_required")
+    def test_docx_recovery_and_privacy(self):
+        def docx(text,ambiguous=False):
+            buf=io.BytesIO()
+            with zipfile.ZipFile(buf,"w") as z:
+                z.writestr("[Content_Types].xml","<Types/>")
+                z.writestr("word/document.xml",f'<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>')
+                if ambiguous: z.writestr("xl/workbook.xml","<workbook/>")
+            return buf.getvalue()
+        from parsers import ParseFailure
+        for filename in ("안내.hwp","안내.docx"):
+            result=extract(docx("가상 신청 안내"),filename,recover=True)
+            self.assertEqual(result["format"],"docx")
+            self.assertEqual(result["status"],"review_required")
+            self.assertIn("가상 신청",result["text"])
+        self.assertEqual(extract(docx("학번 성명"),"안내.hwp",recover=True)["status"],"privacy_review")
+        with self.assertRaisesRegex(ParseFailure,"AMBIGUOUS_DOCUMENT_FORMAT"):
+            extract(docx("가상",True),"안내.hwp",recover=True)
+    def test_invalid_download_checks_unique_replacement(self):
+        from crawler import recover_attachment
+        from parsers import ParseFailure
+        old="https://www.kau.ac.kr/upfile/old.hwp"; new="https://www.kau.ac.kr/upfile/new.hwp"
+        meta={"filename":"테스트 안내.hwp","source_url":old}
+        row={"source_url":canonical("general","1"),"title":"가상 공지","attachments":[meta]}
+        store=Mock(); store.file.return_value=None
+        html=DETAIL.replace("../upfile/2099/01/01/example.hwp",new)
+        for bad_data in (b"not a document", b"<script>error</script>"):
+            fetch=Mock(); fetch.get.side_effect=[(200,{},bad_data),(200,{},html),(200,{},hwpx_fixture())]
+            result=recover_attachment(meta,row,fetch,store)
+            self.assertEqual(result["source_url"],new)
+            self.assertEqual(result["parse_status"],"ok")
+            self.assertEqual(fetch.get.call_count,3)
+        fetch=Mock(); fetch.get.side_effect=[(200,{},b"not a document"),(200,{},html.replace(new,old))]
+        with self.assertRaisesRegex(ParseFailure,"INVALID_OLE_SIGNATURE"):
+            recover_attachment(meta,row,fetch,store)
+        self.assertEqual(fetch.get.call_count,2)
+    def test_retry_failure_does_not_erase_prior_review_text(self):
+        from crawler import retry_attachments
+        from parsers import ParseFailure,ATTACHMENT_REVISION
+        url="https://www.kau.ac.kr/example.pdf"
+        earlier={"filename":"example.pdf","source_url":url,"parse_status":"review_required","extracted":{"text":"가상 기존 텍스트"}}
+        row={"id":"general:1","content":"가상","status":"review_required","attachments":[earlier.copy()]}
+        store=Mock(); store.get.return_value=row; store.attachment_candidates.return_value=[(row["id"],url)]
+        stats={"attachment_failures":0}
+        with patch("crawler.recover_attachment",side_effect=ParseFailure("HTML_RESPONSE")):
+            retry_attachments(store,Mock(),stats,2,["general"])
+        result=row["attachments"][0]
+        self.assertEqual(result["extracted"],earlier["extracted"])
+        self.assertEqual(result["parse_status"],"review_required")
+        self.assertEqual(result["attachment_revision"],ATTACHMENT_REVISION)
+        self.assertEqual(stats["attachment_reprocessed"],{"failed":1})
+        store.record_attachment_attempt.assert_called_once_with(row["id"],url,"failed")
+        store.checkpoint_page.assert_not_called()
+    def test_same_bytes_empty_recovery_does_not_overwrite_cache(self):
+        from crawler import digest
+        from parsers import ParseFailure
+        data=b"%PDF-1.4"; url="https://www.kau.ac.kr/example.pdf"
+        meta={"filename":"example.pdf","source_url":url}
+        previous={**meta,"sha256":digest(data),"parse_status":"review_required","extracted":{"text":"가상 기존 텍스트"}}
+        store=Mock(); store.file.return_value=None
+        fetch=Mock(); fetch.get.return_value=(200,{},data)
+        with patch("crawler.extract",return_value={"status":"review_required","text":""}):
+            with self.assertRaisesRegex(ParseFailure,"RECOVERY_EMPTY_EXTRACTION"):
+                attachment(meta,fetch,store,force=True,previous=previous)
+        store.savefile.assert_not_called()
     def test_invalid_documents(self):
         for name in ("bad.pdf","bad.hwp","bad.hwpx"):
             with self.subTest(name=name),self.assertRaises(ValueError):extract(b"<html>error</html>",name)

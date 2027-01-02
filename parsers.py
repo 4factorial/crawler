@@ -11,8 +11,8 @@ MAX_TEXT = 2_000_000
 # Keep the existing global cache epoch: a new attachment capability must not
 # invalidate every previously collected notice. Targeted retries use this revision.
 PARSER_VERSION = "1.0.2"
-ATTACHMENT_REVISION = "4"
-SUPPORTED = frozenset({"pdf","hwp","hwpx","xls","xlsx","jpg","jpeg","png","zip"})
+ATTACHMENT_REVISION = "5"
+SUPPORTED = frozenset({"pdf","hwp","hwpx","xls","xlsx","jpg","jpeg","png","zip","docx"})
 PRIVATE_HINT = re.compile(r"명단|합격자\s*발표|선발자\s*발표|미통과자|학번|주민등록번호|연락처|휴대전화|성명|생년월일|개인정보")
 MAX_CELLS = 50_000
 MAX_IMAGE_PIXELS = 12_000_000
@@ -369,7 +369,7 @@ def extract_archive(data):
                 break
             processed+=1
             try:
-                result=extract(z.read(entry),entry.filename)
+                result=extract(z.read(entry),entry.filename,archive_member=True)
             except Exception:
                 warnings.append("archive member extraction failed")
                 continue
@@ -380,13 +380,55 @@ def extract_archive(data):
             units.append({"section":f"member {i} ({ext})","text":result["text"]})
     return {"format":"zip","units":units,"warnings":warnings}
 
+OLE_MAGIC = bytes.fromhex("d0cf11e0a1b11ae1")
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+def pdf_signature(data):
+    # A bounded leading whitespace/BOM is harmless; do not search arbitrary
+    # binary or HTML bodies for a coincidental embedded PDF signature.
+    return data[:1024].lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"%PDF-")
+
+def html_response(data):
+    # Error endpoints may return a script, comment or UTF-16 HTML with 200.
+    head=data[:4096]
+    if head.startswith((b"\xff\xfe",b"\xfe\xff")):
+        sample=head.decode("utf-16",errors="replace")
+    else:
+        sample=head.decode("utf-8-sig",errors="replace")
+    sample=sample.lstrip()
+    return sample.startswith("<!--") or bool(re.match(r"<(?:!doctype\s+html|!--|html|head|body|script|title|meta|iframe|div|p)(?:\s|>|/|--)",sample,re.I))
+
+def extract_docx(data):
+    # Read only the main WordprocessingML body. No relationships, external
+    # files, macros, embedded objects or active content are opened/executed.
+    ns="{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    with checked_zip(data,5000) as z:
+        if len([i for i in z.infolist() if i.filename=="word/document.xml"])!=1:
+            raise ParseFailure("AMBIGUOUS_DOCUMENT_FORMAT")
+        root=fromstring(z.read("word/document.xml"))
+        body=root.find(ns+"body")
+        if root.tag!=ns+"document" or body is None: raise ParseFailure("DOCX_PARSE_ERROR")
+        lines=[]; chars=0
+        for paragraph in body.iter(ns+"p"):
+            raw="".join(n.text or "" for n in paragraph.iter(ns+"t"))
+            if private_text(raw): return privacy_result("docx")
+            line=safe_text(raw)
+            chars+=len(line)+1
+            if chars>MAX_TEXT: raise ParseFailure("TEXT_LIMIT")
+            if line: lines.append(line)
+    return {"format":"docx","units":[{"section":"document","text":"\n".join(lines)}],
+            "warnings":["Word document layout and embedded content require review"]}
+
 def actual_document_format(data, declared):
-    # Only strong, supported document signatures; no HTML-to-document fallback.
-    # Recognize spreadsheet containers as well as HWP/PDF. Do not treat generic
-    # ZIP archives as HWPX or XLSX, and reject ambiguous mixed containers.
-    if declared not in ("hwp","hwpx","pdf","xls","xlsx"): return declared
-    if data.startswith(b"%PDF-"): return "pdf"
-    if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
+    # Recognize supported bytes, regardless of the declared supported suffix.
+    # Unknown binary, legacy HWP and ambiguous containers are never indexed.
+    if declared not in SUPPORTED: return declared
+    if pdf_signature(data): return "pdf"
+    if data.startswith(PNG_MAGIC): return "png"
+    if data.startswith(b"\xff\xd8\xff"): return "jpeg" if declared=="jpeg" else "jpg"
+    if data.startswith(b"HWP Document File V3.00"):
+        raise ParseFailure("LEGACY_HWP_UNSUPPORTED")
+    if data.startswith(OLE_MAGIC):
         try:
             with olefile.OleFileIO(io.BytesIO(data)) as doc:
                 hwp=doc.exists("FileHeader") and doc.openstream("FileHeader").read(32).startswith(b"HWP Document File")
@@ -396,32 +438,44 @@ def actual_document_format(data, declared):
                 if xls: return "xls"
         except ParseFailure: raise
         except Exception: pass
+        # Keep the existing format-specific parser for damaged OLE files.
+        if declared in ("hwp","xls"): return declared
+        raise ParseFailure("UNRECOGNIZED_OLE_DOCUMENT")
     if data.startswith(b"PK"):
         with checked_zip(data,5000) as z:
             names={i.filename for i in z.infolist()}
             hwp=any(re.fullmatch(r"Contents/section\d+\.xml",name,re.I) for name in names)
             xls={"[Content_Types].xml","xl/workbook.xml"}.issubset(names)
-            if hwp and xls: raise ParseFailure("AMBIGUOUS_DOCUMENT_FORMAT")
+            word={"[Content_Types].xml","word/document.xml"}.issubset(names)
+            if sum((hwp,xls,word))>1: raise ParseFailure("AMBIGUOUS_DOCUMENT_FORMAT")
             if hwp: return "hwpx"
             if xls: return "xlsx"
+            if word: return "docx"
+            if declared=="zip": return "zip"
+            # A mislabeled archive is recoverable only if it actually includes
+            # supported documents. Archive extraction has tighter limits and
+            # remains review-only; no generic binary-to-text conversion.
+            if any(not i.is_dir() and i.filename.rsplit(".",1)[-1].lower() in SUPPORTED-{"zip","jpg","jpeg","png"} for i in z.infolist()):
+                return "zip"
     return declared
 
-def extract(data,filename,*,recover=False):
+def extract(data,filename,*,recover=False,archive_member=False):
     if len(data)>MAX_BYTES: raise ParseFailure("FILE_SIZE_LIMIT")
     ext=filename.rsplit(".",1)[-1].lower()
     if ext in SUPPORTED and private_text(filename): return privacy_result(ext)
     declared=ext
     # A download endpoint sometimes returns an HTML error with HTTP 200.
     # Never index it or persist its error-page body as an attachment.
-    if re.match(br"<(?:!doctype\s+html|html|head|body)(?:\s|>)",data[:1024].lstrip(b"\xef\xbb\xbf \t\r\n"),re.I):
+    if html_response(data):
         raise ParseFailure("HTML_RESPONSE")
     ext=actual_document_format(data,ext)
-    if ext=="pdf" and not data.startswith(b"%PDF-"): raise ParseFailure("INVALID_PDF_SIGNATURE")
-    if ext in ("hwp","xls") and not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")): raise ParseFailure("INVALID_OLE_SIGNATURE")
-    if ext in ("hwpx","xlsx","zip") and not data.startswith(b"PK"): raise ParseFailure("INVALID_ZIP_SIGNATURE")
+    if archive_member and ext in ("zip","jpg","jpeg","png"): raise ParseFailure("ARCHIVE_MEMBER_UNSUPPORTED")
+    if ext=="pdf" and not pdf_signature(data): raise ParseFailure("INVALID_PDF_SIGNATURE")
+    if ext in ("hwp","xls") and not data.startswith(OLE_MAGIC): raise ParseFailure("INVALID_OLE_SIGNATURE")
+    if ext in ("hwpx","xlsx","zip","docx") and not data.startswith(b"PK"): raise ParseFailure("INVALID_ZIP_SIGNATURE")
     fn={"pdf":lambda d:extract_pdf(d,recover=recover),"hwp":extract_hwp,"hwpx":extract_hwpx,"xls":lambda d:extract_sheet(d,"xls"),
         "xlsx":lambda d:extract_sheet(d,"xlsx"),"jpg":lambda d:extract_image(d,"jpg"),
-        "jpeg":lambda d:extract_image(d,"jpeg"),"png":lambda d:extract_image(d,"png"),"zip":extract_archive}.get(ext)
+        "jpeg":lambda d:extract_image(d,"jpeg"),"png":lambda d:extract_image(d,"png"),"docx":extract_docx,"zip":extract_archive}.get(ext)
     if not fn: raise ParseFailure("UNSUPPORTED_FORMAT")
     try: result=fn(data)
     except ParseFailure: raise
