@@ -112,6 +112,19 @@ def parse_list(html,url,category):
         if len(cells)<4: continue
         title=safe_text(" ".join(str(s).strip() for s in a.find_all(string=True,recursive=False) if str(s).strip()))
         yield {"id":f"{category}:{seq}","notice_id":seq,"title":title,"category":category,"department":safe_text(cells[2].get_text(strip=True)),"published_at":cells[3].get_text(strip=True),"source_url":canonical(category,seq),"has_attachment":bool(row.select_one('img[alt="첨부파일 있음"]'))}
+def has_terminal_row(html):
+    """KAU lists number ordinary notices down to 1 on the final page.
+
+    This is a candidate end signal, not sufficient by itself to finish a pass.
+    A repeated response must also match a freshly fetched preceding page.
+    """
+    soup=BeautifulSoup(html,"html.parser")
+    table=soup.select_one("#sub_article table.table_board")
+    if table is None: return False
+    rows=[row for row in table.select("tbody tr") if row.select_one("td.tit a[href]")]
+    if not rows: return False
+    cells=rows[-1].find_all("td",recursive=False)
+    return bool(cells and cells[0].get_text(strip=True)=="1")
 def parse_detail(html,url):
     s=BeautifulSoup(html,"html.parser")
     article=s.select_one("#sub_article .view")
@@ -336,13 +349,41 @@ def run_backfill(args,fetch,store,stats):
             page,pass_no,dirty,done=store.backfill_state(cat)
             if done: break
             url=board_url(cat,page)
-            rows=list(parse_list(fetch.get(url)[2],url,cat))
+            html=fetch.get(url)[2]
+            rows=list(parse_list(html,url,cat))
             if not rows:
                 store.finish_backfill_pass(cat,page)
                 break
             signature=digest(encode([list_hash(r) for r in rows]).encode())
-            if page>1 and store.page_signature(cat,page-1)==signature:
-                raise RuntimeError("pagination repeated; verify last page before continuing")
+            stored_previous=store.page_signature(cat,page-1) if page>1 else None
+            terminal_candidate=has_terminal_row(html)
+            # A stored fingerprint may refer to an older pagination layout.
+            # Re-read the preceding page only on a suspect match or terminal
+            # candidate; the normal request budget is unchanged otherwise.
+            if page>1 and (stored_previous==signature or terminal_candidate):
+                previous_url=board_url(cat,page-1)
+                previous_html=fetch.get(previous_url)[2]
+                previous_rows=list(parse_list(previous_html,previous_url,cat))
+                if not previous_rows:
+                    print(f"BACKFILL_PREVIOUS_EMPTY board={cat} page={page-1}",flush=True)
+                    raise RuntimeError("previous page unexpectedly empty")
+                # Include IDs even when a row's metadata hash is unavailable.
+                repeated=[(r["id"],list_hash(r)) for r in previous_rows]==[(r["id"],list_hash(r)) for r in rows]
+                if repeated:
+                    if not (terminal_candidate and has_terminal_row(previous_html)):
+                        print(f"BACKFILL_REPEAT_NONTERMINAL board={cat} page={page}",flush=True)
+                        raise RuntimeError("pagination repeated; verify last page before continuing")
+                    # The server clamps out-of-range requests to its last page.
+                    # Refresh changed terminal rows and require another normal
+                    # verification pass if the stored predecessor was stale.
+                    stale=stored_previous!=signature
+                    if stale:
+                        for row in rows: ingest(row,fetch,store,stats,backfill=True)
+                    print(f"BACKFILL_END board={cat} page={page-1} stale={int(stale)}",flush=True)
+                    store.finish_backfill_pass(cat,page,force_verify=stale)
+                    break
+                if stored_previous==signature:
+                    print(f"BACKFILL_STALE_SIGNATURE board={cat} page={page}",flush=True)
             for row in rows:
                 if row["id"] in seen: continue
                 seen.add(row["id"])

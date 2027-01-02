@@ -253,13 +253,13 @@ class PostgresStore:
             (self.source_id,category,page,signature))
             self.db.execute("""UPDATE crawl.backfill_progress SET next_page=%s,dirty=%s,updated_at=now()
             WHERE source_id=%s AND category=%s""",(page+1,dirty,self.source_id,category))
-    def finish_backfill_pass(self,category,page):
+    def finish_backfill_pass(self,category,page,*,force_verify=False):
         with self.db.transaction():
             next_page,pass_no,dirty,done=self.backfill_state(category)
             if done or next_page!=page: raise RuntimeError("backfill checkpoint mismatch")
             extra=self.db.execute("""SELECT 1 FROM crawl.backfill_pages WHERE source_id=%s
             AND category=%s AND page>=%s LIMIT 1""",(self.source_id,category,page)).fetchone()
-            complete=pass_no>1 and not dirty and not extra
+            complete=pass_no>1 and not dirty and not extra and not force_verify
             self.db.execute("DELETE FROM crawl.backfill_pages WHERE source_id=%s AND category=%s AND page>=%s",
             (self.source_id,category,page))
             self.db.execute("""UPDATE crawl.backfill_progress SET next_page=%s,pass_no=%s,dirty=false,
