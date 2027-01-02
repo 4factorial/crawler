@@ -11,7 +11,7 @@ MAX_TEXT = 2_000_000
 # Keep the existing global cache epoch: a new attachment capability must not
 # invalidate every previously collected notice. Targeted retries use this revision.
 PARSER_VERSION = "1.0.2"
-ATTACHMENT_REVISION = "3"
+ATTACHMENT_REVISION = "4"
 SUPPORTED = frozenset({"pdf","hwp","hwpx","xls","xlsx","jpg","jpeg","png","zip"})
 PRIVATE_HINT = re.compile(r"명단|합격자\s*발표|선발자\s*발표|미통과자|학번|주민등록번호|연락처|휴대전화|성명|생년월일|개인정보")
 MAX_CELLS = 50_000
@@ -34,10 +34,12 @@ def checked_zip(data, max_members=200):
     except zipfile.BadZipFile:
         raise ParseFailure("INVALID_ZIP") from None
     entries=z.infolist()
-    if (len(entries)>max_members or sum(i.file_size for i in entries)>MAX_EXPANDED
-        or any(i.flag_bits & 1 for i in entries)):
+    if any(i.flag_bits & 1 for i in entries):
         z.close()
-        raise ParseFailure("ARCHIVE_LIMIT_OR_ENCRYPTED")
+        raise ParseFailure("ARCHIVE_ENCRYPTED")
+    if len(entries)>max_members or sum(i.file_size for i in entries)>MAX_EXPANDED:
+        z.close()
+        raise ParseFailure("ARCHIVE_LIMIT")
     return z
 
 
@@ -346,11 +348,15 @@ def ocr_png(data, *, timeout=25):
 def extract_archive(data):
     units=[]; chars=0
     warnings=["archive contents require review"]
-    with checked_zip(data,12) as z:
-        # Never extract to a filesystem, follow nested ZIPs or execute entries.
-        for i,entry in enumerate(z.infolist(),1):
+    with checked_zip(data,200) as z:
+        # Inspect all bounded member names for privacy before any extraction.
+        # Process a maximum of 12 supported documents, never nested ZIPs or
+        # executables; keep the existing expanded-byte and text limits.
+        entries=z.infolist()
+        if any(private_text(entry.filename) for entry in entries): return privacy_result("zip")
+        processed=0
+        for i,entry in enumerate(entries,1):
             if entry.is_dir(): continue
-            if private_text(entry.filename): return privacy_result("zip")
             ext=entry.filename.rsplit(".",1)[-1].lower()
             if ext not in SUPPORTED or ext in ("zip","jpg","jpeg","png"):
                 warnings.append("archive member skipped (unsupported or nested)")
@@ -358,6 +364,10 @@ def extract_archive(data):
             if entry.file_size>MAX_BYTES:
                 warnings.append("archive member skipped (size)")
                 continue
+            if processed>=12:
+                warnings.append("archive member extraction budget reached")
+                break
+            processed+=1
             try:
                 result=extract(z.read(entry),entry.filename)
             except Exception:
@@ -371,23 +381,29 @@ def extract_archive(data):
     return {"format":"zip","units":units,"warnings":warnings}
 
 def actual_document_format(data, declared):
-    # Only recognize strong signatures for supported core documents. A generic
-    # ZIP or HTML error response is never treated as HWPX.
-    if declared not in ("hwp","hwpx","pdf"): return declared
+    # Only strong, supported document signatures; no HTML-to-document fallback.
+    # Recognize spreadsheet containers as well as HWP/PDF. Do not treat generic
+    # ZIP archives as HWPX or XLSX, and reject ambiguous mixed containers.
+    if declared not in ("hwp","hwpx","pdf","xls","xlsx"): return declared
     if data.startswith(b"%PDF-"): return "pdf"
     if data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")):
-        if declared=="hwp": return declared
         try:
             with olefile.OleFileIO(io.BytesIO(data)) as doc:
-                if doc.exists("FileHeader") and doc.openstream("FileHeader").read(32).startswith(b"HWP Document File"):
-                    return "hwp"
+                hwp=doc.exists("FileHeader") and doc.openstream("FileHeader").read(32).startswith(b"HWP Document File")
+                xls=doc.exists("Workbook") or doc.exists("Book")
+                if hwp and xls: raise ParseFailure("AMBIGUOUS_DOCUMENT_FORMAT")
+                if hwp: return "hwp"
+                if xls: return "xls"
+        except ParseFailure: raise
         except Exception: pass
     if data.startswith(b"PK"):
-        try:
-            with checked_zip(data,5000) as z:
-                if any(re.fullmatch(r"Contents/section\d+\.xml",i.filename,re.I) for i in z.infolist()):
-                    return "hwpx"
-        except ParseFailure: pass
+        with checked_zip(data,5000) as z:
+            names={i.filename for i in z.infolist()}
+            hwp=any(re.fullmatch(r"Contents/section\d+\.xml",name,re.I) for name in names)
+            xls={"[Content_Types].xml","xl/workbook.xml"}.issubset(names)
+            if hwp and xls: raise ParseFailure("AMBIGUOUS_DOCUMENT_FORMAT")
+            if hwp: return "hwpx"
+            if xls: return "xlsx"
     return declared
 
 def extract(data,filename,*,recover=False):
@@ -395,6 +411,10 @@ def extract(data,filename,*,recover=False):
     ext=filename.rsplit(".",1)[-1].lower()
     if ext in SUPPORTED and private_text(filename): return privacy_result(ext)
     declared=ext
+    # A download endpoint sometimes returns an HTML error with HTTP 200.
+    # Never index it or persist its error-page body as an attachment.
+    if re.match(br"<(?:!doctype\s+html|html|head|body)(?:\s|>)",data[:1024].lstrip(b"\xef\xbb\xbf \t\r\n"),re.I):
+        raise ParseFailure("HTML_RESPONSE")
     ext=actual_document_format(data,ext)
     if ext=="pdf" and not data.startswith(b"%PDF-"): raise ParseFailure("INVALID_PDF_SIGNATURE")
     if ext in ("hwp","xls") and not data.startswith(bytes.fromhex("d0cf11e0a1b11ae1")): raise ParseFailure("INVALID_OLE_SIGNATURE")
@@ -437,3 +457,4 @@ if __name__ == "__main__":
         sys.stdout.buffer.write(result.encode("utf-8"))
     except Exception:
         sys.exit(1)
+
