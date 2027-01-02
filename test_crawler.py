@@ -263,12 +263,62 @@ class Tests(unittest.TestCase):
     def test_backfill_repeat_page_guard(self):
         args=Mock(board=["general"],batch_pages=1,retry_limit=5)
         store=Mock();store.backfill_state.return_value=(2,1,False,False);store.pending_notices.return_value=[]
-        fetch=Mock();fetch.get.return_value=(200,{},LIST)
+        nonterminal=LIST.replace("<td>1</td>","<td>21</td>",1)
+        fetch=Mock();fetch.get.return_value=(200,{},nonterminal)
         from crawler import digest,encode
-        rows=list(parse_list(LIST,"https://www.kau.ac.kr/kaulife/notice.php","general"))
+        rows=list(parse_list(nonterminal,"https://www.kau.ac.kr/kaulife/notice.php","general"))
         store.page_signature.return_value=digest(encode([list_hash(r) for r in rows]).encode())
         with self.assertRaises(RuntimeError):run_backfill(args,fetch,store,{})
         store.checkpoint_page.assert_not_called()
+        store.finish_backfill_pass.assert_not_called()
+    def test_backfill_stale_previous_signature_continues(self):
+        from crawler import digest,encode,board_url
+        args=Mock(board=["general"],batch_pages=1,retry_limit=5)
+        store=Mock();store.backfill_state.return_value=(127,1,False,False);store.pending_notices.return_value=[]
+        current=LIST.replace("<td>1</td>","<td>1500</td>",1)
+        previous=current.replace("seq=10001","seq=10002")
+        signature=digest(encode([list_hash(r) for r in parse_list(current,board_url("general",127),"general")]).encode())
+        store.page_signature.return_value=signature
+        fetch=Mock();fetch.get.side_effect=[(200,{},current),(200,{},previous)]
+        with patch("crawler.ingest") as ingest_mock:
+            run_backfill(args,fetch,store,{})
+        ingest_mock.assert_called_once()
+        store.checkpoint_page.assert_called_once_with("general",127,signature)
+        store.finish_backfill_pass.assert_not_called()
+    def test_backfill_terminal_repeat_finishes_only_that_board(self):
+        from crawler import digest,encode,board_url
+        args=Mock(board=["academic","general"],batch_pages=1,retry_limit=5)
+        store=Mock();store.backfill_state.return_value=(127,1,False,False);store.pending_notices.return_value=[]
+        final_sig=digest(encode([list_hash(r) for r in parse_list(LIST,board_url("academic",127),"academic")]).encode())
+        store.page_signature.side_effect=lambda category,page: final_sig if category=="academic" else "different"
+        general=LIST.replace("<td>1</td>","<td>1500</td>",1)
+        fetch=Mock();fetch.get.side_effect=[(200,{},LIST),(200,{},LIST),(200,{},general)]
+        with patch("crawler.ingest") as ingest_mock:
+            run_backfill(args,fetch,store,{})
+        store.finish_backfill_pass.assert_called_once_with("academic",127,force_verify=False)
+        self.assertEqual(store.checkpoint_page.call_args.args[:2],("general",127))
+        ingest_mock.assert_called_once()
+    def test_backfill_stale_terminal_refreshes_and_forces_verification(self):
+        args=Mock(board=["academic"],batch_pages=1,retry_limit=5)
+        store=Mock();store.backfill_state.return_value=(127,2,False,False);store.pending_notices.return_value=[]
+        store.page_signature.return_value="stale"
+        fetch=Mock();fetch.get.return_value=(200,{},LIST)
+        with patch("crawler.ingest") as ingest_mock:
+            run_backfill(args,fetch,store,{})
+        ingest_mock.assert_called_once()
+        store.finish_backfill_pass.assert_called_once_with("academic",127,force_verify=True)
+        store.checkpoint_page.assert_not_called()
+    def test_backfill_terminal_candidate_not_repeated_is_collected(self):
+        args=Mock(board=["academic"],batch_pages=1,retry_limit=5)
+        store=Mock();store.backfill_state.return_value=(126,1,False,False);store.pending_notices.return_value=[]
+        store.page_signature.return_value="previous"
+        previous=LIST.replace("<td>1</td>","<td>21</td>",1).replace("seq=10001","seq=10002")
+        fetch=Mock();fetch.get.side_effect=[(200,{},LIST),(200,{},previous)]
+        with patch("crawler.ingest") as ingest_mock:
+            run_backfill(args,fetch,store,{})
+        ingest_mock.assert_called_once()
+        store.checkpoint_page.assert_called_once()
+        store.finish_backfill_pass.assert_not_called()
     def test_429_not_retried(self):
         f=Fetcher();f._one=Mock(return_value=(429,{},b""))
         with self.assertRaises(HTTPError):f.get("https://www.kau.ac.kr/",check_robots=False)

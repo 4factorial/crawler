@@ -95,6 +95,16 @@ class DatabaseTests(unittest.TestCase):
         self.assertTrue(self.db.finish_backfill_pass("general",2))
         self.assertTrue(self.db.backfill_state("general")[3])
         self.assertEqual(self.db.backfill_state("academic"),(1,1,False,False))
+    def test_backfill_force_verify_prevents_false_completion(self):
+        self.db.checkpoint_page("academic",1,"original")
+        self.assertFalse(self.db.finish_backfill_pass("academic",2))
+        self.db.checkpoint_page("academic",1,"original")
+        self.assertFalse(self.db.finish_backfill_pass("academic",2,force_verify=True))
+        self.assertEqual(self.db.backfill_state("academic"),(1,3,False,False))
+        self.db.checkpoint_page("academic",1,"updated")
+        self.assertFalse(self.db.finish_backfill_pass("academic",2))
+        self.db.checkpoint_page("academic",1,"updated")
+        self.assertTrue(self.db.finish_backfill_pass("academic",2))
     def test_detail_check_and_audit(self):
         row=fixture()
         self.db.save(row)
