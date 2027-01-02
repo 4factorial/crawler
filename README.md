@@ -205,3 +205,25 @@ SELECT count(*) FROM crawl.chunks WHERE source_id='kau-main';
   entries remain in the denominator; no-count case is N/A.
 - A permanent missing, encrypted, damaged or privacy-restricted original may
   remain unavailable; no claim of complete recovery is made.
+
+
+### v3.4: independent safe search chunks
+
+- Notice payload/status, attachment statuses and backfill checkpoints remain
+  authoritative and unchanged by the derived-data migration.
+- For review-required notices, only independently screened public body text and
+  individually OK attachments can produce chunks. Privacy hints in parent
+  title/body/tables block the entire review notice; privacy hints in an OK
+  attachment block that attachment. Images and unverified attachments are not
+  indexed. Privacy, unavailable and failed notices remain excluded.
+- Each normal cron adds at most 500 legacy review notices' missing chunks
+  within a 45-second soft budget, using a separate additive progress table.
+  Existing chunks/embeddings are not deleted or rebuilt by this pass.
+  This requires no network requests or original notice updates; subsequent
+  normal writes use the same eligibility rules and stable chunk IDs.
+- The AI service must also accept review-required notices **only via existing
+  screened chunks**, never by directly consuming unreviewed payload text.
+  Embeddings and analysis remain the responsibility of the AI worker.
+- Run reports expose `chunk_refresh.scanned/chunks_added/done` and
+  `inventory.notices_with_body_chunks` / `review_notices_with_chunks` counts
+  to verify rollout without querying individual records.
