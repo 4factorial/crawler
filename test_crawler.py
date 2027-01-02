@@ -326,6 +326,44 @@ class Tests(unittest.TestCase):
         self.assertEqual(stats["attachment_reprocessed"],{"failed":1})
         store.record_attachment_attempt.assert_called_once_with(row["id"],url,"failed")
         store.checkpoint_page.assert_not_called()
+    def test_review_with_recovery_error_is_retried_and_cleared_on_success(self):
+        from crawler import retry_attachments
+        from parsers import ATTACHMENT_REVISION
+        url="https://www.kau.ac.kr/notice.hwpx"
+        old={"filename":"notice.hwpx","source_url":url,"parse_status":"review_required",
+             "attachment_revision":ATTACHMENT_REVISION,"recovery_error":"HTML_RESPONSE",
+             "extracted":{"text":"가상 기존 텍스트"}}
+        row={"id":"general:1","content":"가상","status":"review_required","attachments":[old]}
+        store=Mock(); store.get.return_value=row; store.attachment_candidates.return_value=[(row["id"],url)]
+        store.file.return_value=None
+        fetch=Mock(); fetch.get.return_value=(200,{},hwpx_fixture())
+        stats={"attachment_failures":0}
+        retry_attachments(store,fetch,stats,2,["general"])
+        self.assertEqual(row["attachments"][0]["parse_status"],"ok")
+        self.assertNotIn("recovery_error",row["attachments"][0])
+        self.assertEqual(stats["attachment_reprocessed"],{"ok":1})
+        store.checkpoint_page.assert_not_called()
+    def test_replacement_same_bytes_empty_recovery_preserves_previous(self):
+        from crawler import retry_attachments,digest
+        from parsers import ATTACHMENT_REVISION
+        old="https://www.kau.ac.kr/upfile/old.hwp"; new="https://www.kau.ac.kr/upfile/new.hwp"
+        data=b"%PDF-1.4"
+        previous={"filename":"테스트 안내.hwp","source_url":old,"sha256":digest(data),
+                  "parse_status":"review_required","extracted":{"text":"가상 기존 텍스트"}}
+        row={"id":"general:1","source_url":canonical("general","1"),"title":"가상 안내","content":"가상","status":"review_required","attachments":[previous]}
+        store=Mock(); store.get.return_value=row; store.file.return_value=None
+        store.attachment_candidates.return_value=[(row["id"],old)]
+        fetch=Mock(); fetch.get.side_effect=[HTTPError(404),(200,{},DETAIL.replace("../upfile/2099/01/01/example.hwp",new)),(200,{},data)]
+        stats={"attachment_failures":0}
+        with patch("crawler.extract",return_value={"status":"review_required","text":""}):
+            retry_attachments(store,fetch,stats,2,["general"])
+        self.assertEqual(row["attachments"][0]["source_url"],old)
+        self.assertEqual(row["attachments"][0]["extracted"],previous["extracted"])
+        self.assertEqual(row["attachments"][0]["recovery_error"],"RECOVERY_EMPTY_EXTRACTION")
+        self.assertEqual(row["attachments"][0]["attachment_revision"],ATTACHMENT_REVISION)
+        self.assertEqual(stats["attachment_reprocessed"],{"failed":1})
+        store.savefile.assert_not_called()
+        store.checkpoint_page.assert_not_called()
     def test_same_bytes_empty_recovery_does_not_overwrite_cache(self):
         from crawler import digest
         from parsers import ParseFailure

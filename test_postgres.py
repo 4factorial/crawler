@@ -173,6 +173,20 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual({url for _,url in self.db.attachment_candidates(10,["general"])},
                          {base+"word.docx",base+"broken.hwp"})
         self.assertEqual(self.db.page_signature("general",1),"existing")
+    def test_review_recovery_error_retries_with_cooldown_and_cap(self):
+        from parsers import ATTACHMENT_REVISION
+        row=fixture(); row["status"]="review_required"; url="https://www.kau.ac.kr/review.pdf"
+        row["attachments"].append({"filename":"review.pdf","source_url":url,"parse_status":"review_required",
+            "attachment_revision":ATTACHMENT_REVISION,"recovery_error":"HTML_RESPONSE","extracted":{"text":"가상"}})
+        self.db.save(row); self.db.checkpoint_page("general",1,"existing")
+        candidate=(row["id"],url)
+        for _ in range(3):
+            self.assertIn(candidate,self.db.attachment_candidates(10,["general"]))
+            self.db.record_attachment_attempt(*candidate,"failed")
+            self.assertNotIn(candidate,self.db.attachment_candidates(10,["general"]))
+            self.db.db.execute("UPDATE crawl.attachment_attempts SET last_attempt=now()-interval '2 days' WHERE source_id=%s",(self.source,))
+        self.assertNotIn(candidate,self.db.attachment_candidates(10,["general"]))
+        self.assertEqual(self.db.page_signature("general",1),"existing")
     def test_legacy_refresh_resume_without_modifying_existing_rows(self):
         row=fixture(); row["status"]="review_required"
         row["attachments"].append({"parse_status":"failed","source_url":"https://www.kau.ac.kr/bad.pdf"})

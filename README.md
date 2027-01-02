@@ -243,7 +243,8 @@ SELECT count(*) FROM crawl.chunks WHERE source_id='kau-main';
 - Missing or invalid-signature downloads may look up a unique changed
   same-filename link on the original public notice, using the same HTTPS/robots
   policies. No guessed links. Failed review retries retain their prior
-  review-only text; a same-byte empty retry does not replace the file cache.
+  review-only text and retain the same three-attempt/cooldown budget; a same-byte
+  empty retry (including a changed link) does not replace the file cache.
 - Monitor sanitized error codes and `attachment_reprocessed` in scheduled runs;
   actual recovery depends on the source files. No guarantee of recovery for
   removed, damaged, protected, legacy or over-limit documents.

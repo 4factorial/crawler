@@ -325,7 +325,7 @@ def recover_attachment(meta,row,fetch,store,*,previous=None):
         if any(a.get("source_url")==matches[0] for a in row.get("attachments",[])): raise original
         try: url=valid_url(matches[0])
         except ValueError: raise original
-        return attachment({**meta,"source_url":url},fetch,store,force=True)
+        return attachment({**meta,"source_url":url},fetch,store,force=True,previous=previous)
 
 def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
     """Only target stored attachments. A missing file may check its public
@@ -339,7 +339,8 @@ def retry_attachments(store,fetch,stats,limit,boards,*,budget_seconds=120):
         for i,a in enumerate(row.get("attachments",[])):
             if a["source_url"]!=url or a["parse_status"] not in ("failed","unsupported","review_required","deferred"): continue
             if Path(a["filename"]).suffix.lower() not in EXTENSIONS: continue
-            if a["parse_status"] not in ("failed","deferred") and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
+            retrying_review=a["parse_status"]=="review_required" and bool(a.get("recovery_error"))
+            if a["parse_status"] not in ("failed","deferred") and not retrying_review and a.get("attachment_revision")==ATTACHMENT_REVISION: continue
             meta={k:a[k] for k in ("filename","source_url")}
             blocked=None
             try:
