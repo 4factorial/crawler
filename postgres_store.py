@@ -6,12 +6,14 @@ chunks and write vectors with an optimistic hash check.
 import hashlib
 import json
 import math
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 DEFAULT_SOURCE = "kau-main"
 LOCK_KEY = 406621068
 CHUNK_VERSION = "1"
+CHUNK_REFRESH_POLICY = "review-safe-v1"
 SCHEMA = r"""
 CREATE EXTENSION IF NOT EXISTS vector;
 CREATE SCHEMA IF NOT EXISTS crawl;
@@ -73,6 +75,11 @@ CREATE TABLE IF NOT EXISTS crawl.attachment_attempts (
     last_attempt timestamptz NOT NULL DEFAULT now(), status text NOT NULL,
     PRIMARY KEY(source_id,notice_id,url,revision)
 );
+CREATE TABLE IF NOT EXISTS crawl.chunk_refresh_progress (
+    source_id text NOT NULL, policy text NOT NULL,
+    last_notice_id text NOT NULL DEFAULT '', done boolean NOT NULL DEFAULT false,
+    PRIMARY KEY(source_id,policy)
+);
 CREATE TABLE IF NOT EXISTS crawl.runs (
     run_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, source_id text NOT NULL,
     started_at timestamptz NOT NULL DEFAULT now(), finished_at timestamptz,
@@ -95,23 +102,39 @@ def split_text(text, size=850, overlap=100):
             break
 
 def make_chunks(row):
-    """Only known-clean extraction status is indexed; other notices stay reviewable."""
-    if row.get("status") != "ok":
+    """Review-only notices can expose conservatively screened, independent text.
+    Privacy/unavailable/failed notices remain completely excluded."""
+    from parsers import private_text
+    status=row.get("status")
+    if status not in ("ok","review_required"): return []
+    review=status=="review_required"
+    def sensitive(value):
+        if isinstance(value,str): return private_text(value)
+        if isinstance(value,list): return any(sensitive(v) for v in value)
+        if isinstance(value,dict): return any(sensitive(v) for v in value.values())
+        return False
+    # Do not expose any part of a review notice whose parent context has
+    # privacy hints, including table cells and already masked identifiers.
+    if review and any(sensitive(row.get(k)) for k in ("title","content","tables","table_text")):
         return []
     chunks=[]
     def add(origin, url, locator, text):
         for i,body in enumerate(split_text(text)):
             identity=stable_hash([origin,url,locator,i])[:32]
-            # Include title context in the stored text for retrieval.
+            # Preserve existing IDs/hashes; unchanged embeddings stay usable.
             content=f"{row.get('title','')}\n{body}".strip()
             chunks.append((identity,origin,url,locator,content,stable_hash([CHUNK_VERSION,content])))
     add("notice",row["source_url"],"body",row.get("content",""))
     for a in row.get("attachments",[]):
         if a.get("parse_status")!="ok": continue
-        for i,u in enumerate(a.get("extracted",{}).get("units",[])):
+        extracted=a.get("extracted",{})
+        # The attachment itself must be OK and pass the additional privacy
+        # gate for newly eligible notices. Never use review-only extraction.
+        if review and (sensitive(a.get("filename")) or sensitive(extracted)): continue
+        for i,u in enumerate(extracted.get("units",[])):
             locator=str(u.get("page",u.get("section",i+1)))
             text=u.get("text","")
-            if a.get("extracted",{}).get("format") in ("pdf","hwp"):
+            if extracted.get("format") in ("pdf","hwp"):
                 tables=["\n".join(" | ".join(map(str,r)) for r in t.get("rows",[])) for t in u.get("tables",[])]
                 text+="\n"+"\n".join(tables)
             add("attachment",a["source_url"],locator,text)
@@ -297,6 +320,43 @@ class PostgresStore:
             WHERE e.source_id=c.source_id AND e.notice_id=c.notice_id AND e.chunk_id=c.chunk_id
             AND e.content_hash<>c.content_hash AND c.source_id=%s AND c.notice_id=%s""",(self.source_id,row["id"]))
         return changed
+    def refresh_review_chunks(self,limit=500,budget_seconds=45):
+        """Add only missing derived chunks for legacy review notices.
+        A separate durable cursor is committed with each row, without changing
+        notice payloads, original timestamps, attachments or crawler checkpoints."""
+        if not 1<=limit<=500: raise ValueError("invalid refresh limit")
+        stats={"scanned":0,"chunks_added":0,"done":False}
+        deadline=time.monotonic()+budget_seconds
+        with self.db.transaction():
+            self.db.execute("""INSERT INTO crawl.chunk_refresh_progress(source_id,policy)
+                VALUES(%s,%s) ON CONFLICT DO NOTHING""",(self.source_id,CHUNK_REFRESH_POLICY))
+        while stats["scanned"]<limit and time.monotonic()<deadline:
+            with self.db.transaction():
+                self.db.execute("SET LOCAL statement_timeout = '10s'")
+                cursor,done=self.db.execute("""SELECT last_notice_id,done FROM crawl.chunk_refresh_progress
+                    WHERE source_id=%s AND policy=%s FOR UPDATE""",(self.source_id,CHUNK_REFRESH_POLICY)).fetchone()
+                if done:
+                    stats["done"]=True
+                    break
+                candidate=self.db.execute("""SELECT notice_id,payload FROM crawl.notices
+                    WHERE source_id=%s AND status='review_required' AND notice_id>%s
+                    ORDER BY notice_id LIMIT 1 FOR UPDATE""",(self.source_id,cursor)).fetchone()
+                if not candidate:
+                    self.db.execute("""UPDATE crawl.chunk_refresh_progress SET done=true
+                        WHERE source_id=%s AND policy=%s""",(self.source_id,CHUNK_REFRESH_POLICY))
+                    stats["done"]=True
+                    break
+                nid,row=candidate
+                added=0
+                for chunk in make_chunks(row):
+                    result=self.db.execute("""INSERT INTO crawl.chunks VALUES(%s,%s,%s,%s,%s,%s,%s,%s)
+                        ON CONFLICT DO NOTHING""",(self.source_id,nid,*chunk))
+                    added+=result.rowcount
+                self.db.execute("""UPDATE crawl.chunk_refresh_progress SET last_notice_id=%s
+                    WHERE source_id=%s AND policy=%s""",(nid,self.source_id,CHUNK_REFRESH_POLICY))
+            stats["scanned"]+=1
+            stats["chunks_added"]+=added
+        return stats
     def mark_unavailable(self,id):
         old=self.get(id)
         if old:
@@ -334,17 +394,24 @@ class PostgresStore:
                 FROM crawl.notices n
                 CROSS JOIN LATERAL jsonb_array_elements(COALESCE(n.payload->'attachments','[]'::jsonb)) a
                 WHERE n.source_id=%s AND n.category IN ('general','academic') GROUP BY n.category""",(self.source_id,)).fetchall()
-            indexed=self.db.execute("""SELECT n.category,count(DISTINCT n.notice_id)
+            indexed=self.db.execute("""SELECT n.category,count(DISTINCT n.notice_id),
+                count(DISTINCT n.notice_id) FILTER (WHERE c.origin='notice'),
+                count(DISTINCT n.notice_id) FILTER (WHERE n.status='review_required')
                 FROM crawl.notices n JOIN crawl.chunks c USING(source_id,notice_id)
                 WHERE n.source_id=%s AND n.category IN ('general','academic') GROUP BY n.category""",(self.source_id,)).fetchall()
         notice_keys=("total","ok","review_required","privacy_review","unavailable")
         attachment_keys=("total","ok","ok_with_text","review_required","review_with_text","failed","deferred","unsupported","privacy_review")
         result={"notices":{b:dict.fromkeys(notice_keys,0) for b in ("general","academic")},
                 "attachments":{b:dict.fromkeys(attachment_keys,0) for b in ("general","academic")},
-                "notices_with_chunks":dict.fromkeys(("general","academic"),0)}
+                "notices_with_chunks":dict.fromkeys(("general","academic"),0),
+                "notices_with_body_chunks":dict.fromkeys(("general","academic"),0),
+                "review_notices_with_chunks":dict.fromkeys(("general","academic"),0)}
         for board,*counts in notices: result["notices"][board]=dict(zip(notice_keys,counts))
         for board,*counts in attachments: result["attachments"][board]=dict(zip(attachment_keys,counts))
-        for board,count in indexed: result["notices_with_chunks"][board]=count
+        for board,count,body_count,review_count in indexed:
+            result["notices_with_chunks"][board]=count
+            result["notices_with_body_chunks"][board]=body_count
+            result["review_notices_with_chunks"][board]=review_count
         return result
 
     def start_run(self):
@@ -377,4 +444,5 @@ class PostgresStore:
         WHERE e.model=%s AND e.dimension=%s AND e.content_hash=c.content_hash
         ORDER BY e.embedding <=> %s::vector LIMIT %s""",(literal,model,len(values),literal,limit)).fetchall()
     def close(self): self.db.close()
+
 

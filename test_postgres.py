@@ -25,11 +25,32 @@ class PureTests(unittest.TestCase):
         self.assertEqual(a[0][0],b[0][0])
         self.assertNotEqual(a[0][5],b[0][5])
         self.assertEqual(a[1],b[1])
-    def test_review_is_not_searchable(self):
+    def test_review_body_and_verified_attachment_are_searchable(self):
         row=fixture()
-        for status in ("review_required","privacy_review","failed"):
+        old=make_chunks(row)
+        row["status"]="review_required"
+        row["attachments"] += [
+            {"parse_status":status,"source_url":"https://www.kau.ac.kr/"+status,
+             "extracted":{"units":[{"text":"가상 미검수 내용"}]}}
+            for status in ("review_required","failed","privacy_review","unsupported","deferred")]
+        self.assertEqual(make_chunks(row),old)
+        self.assertNotIn("미검수",str(make_chunks(row)))
+        for status in ("privacy_review","failed","unavailable"):
             row["status"]=status
             self.assertEqual(make_chunks(row),[])
+    def test_review_parent_privacy_gate(self):
+        for key,value in (("title","합격자 발표"),("content","[이메일]"),
+                          ("tables",[{"rows":[["학번","성명"]]}]),("table_text","개인정보")):
+            row=fixture(); row["status"]="review_required"; row[key]=value
+            self.assertEqual(make_chunks(row),[])
+    def test_review_attachment_privacy_gate(self):
+        row=fixture(); row["status"]="review_required"
+        row["attachments"][0]["extracted"]["units"][0]["text"]="학번 성명"
+        chunks=make_chunks(row)
+        self.assertEqual([c[1] for c in chunks],["notice"])
+        self.assertNotIn("학번",str(chunks))
+        row=fixture(); row["status"]="review_required"; row["attachments"][0]["filename"]="명단.pdf"
+        self.assertEqual([c[1] for c in make_chunks(row)],["notice"])
     def test_split(self):
         self.assertEqual(list(split_text("123456789",5,2)),["12345","45678","789"])
         self.assertEqual(list(split_text("  ")),[])
@@ -60,7 +81,7 @@ class DatabaseTests(unittest.TestCase):
         self.source="test-"+uuid.uuid4().hex
         self.db=PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
     def tearDown(self):
-        for table in ("notices","files","failures","runs","detail_checks","backfill_progress","backfill_pages","attachment_attempts"):
+        for table in ("notices","files","failures","runs","detail_checks","backfill_progress","backfill_pages","attachment_attempts","chunk_refresh_progress"):
             self.db.db.execute(f"DELETE FROM crawl.{table} WHERE source_id=%s",(self.source,))
         self.db.close()
     def test_store_embedding_and_invalidation(self):
@@ -140,6 +161,33 @@ class DatabaseTests(unittest.TestCase):
         self.db.db.execute("UPDATE crawl.attachment_attempts SET last_attempt=now()-interval '2 days' WHERE source_id=%s",(self.source,))
         self.assertNotIn((row["id"],base+"retry.pdf"),self.db.attachment_candidates(10,["general"]))
         self.assertEqual(self.db.backfill_state("general"),(2,1,False,False))
+    def test_legacy_refresh_resume_without_modifying_existing_rows(self):
+        row=fixture(); row["status"]="review_required"
+        row["attachments"].append({"parse_status":"failed","source_url":"https://www.kau.ac.kr/bad.pdf"})
+        self.db.save(row)
+        original=self.db.get(row["id"])
+        # Simulate a legacy review notice without derived chunks.
+        self.db.db.execute("DELETE FROM crawl.chunks WHERE source_id=%s AND notice_id=%s",(self.source,row["id"]))
+        safe=fixture(); safe["id"]="general:2"; self.db.save(safe)
+        existing=self.db.pending_chunks("test-model",3)
+        existing=[c for c in existing if c[0]==self.source and c[1]==safe["id"]][0]
+        self.assertTrue(self.db.put_embedding(*existing[:4],"test-model",[1,0,0]))
+        unsafe=fixture(); unsafe["id"]="general:3"; unsafe["status"]="review_required"; unsafe["title"]="합격자 발표"
+        self.db.save(unsafe)
+        self.db.checkpoint_page("general",1,"existing-checkpoint")
+        before=self.db.backfill_state("general")
+        first=self.db.refresh_review_chunks(limit=1)
+        self.assertEqual(first,{"scanned":1,"chunks_added":2,"done":False})
+        self.db.close()
+        self.db=PostgresStore(os.environ["TEST_DATABASE_URL"],self.source)
+        second=self.db.refresh_review_chunks(limit=5)
+        self.assertEqual(second,{"scanned":1,"chunks_added":0,"done":True})
+        self.assertEqual(self.db.refresh_review_chunks(),{"scanned":0,"chunks_added":0,"done":True})
+        self.assertEqual(self.db.get(row["id"]),original)
+        self.assertEqual(self.db.backfill_state("general"),before)
+        self.assertEqual(self.db.page_signature("general",1),"existing-checkpoint")
+        self.assertEqual(self.db.db.execute("SELECT count(*) FROM crawl.embeddings WHERE source_id=%s",(self.source,)).fetchone()[0],1)
+        self.assertEqual(self.db.db.execute("SELECT count(*) FROM crawl.chunks WHERE source_id=%s AND notice_id=%s",(self.source,unsafe["id"])).fetchone()[0],0)
     def test_inventory_counts_aggregate_without_checkpoint_change(self):
         row=fixture()
         row["attachments"][0]["extracted"]["text"]="가상 첨부 내용"
@@ -156,6 +204,9 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(counts["attachments"]["general"]["review_with_text"],1)
         self.assertEqual(counts["attachments"]["general"]["failed"],1)
         self.assertEqual(counts["notices"]["academic"]["total"],0)
+        self.assertEqual(counts["notices_with_chunks"]["general"],1)
+        self.assertEqual(counts["notices_with_body_chunks"]["general"],1)
+        self.assertEqual(counts["review_notices_with_chunks"]["general"],1)
         self.assertEqual(self.db.backfill_state("general"),before)
     def test_legacy_attachment_failure_retired_before_save(self):
         row=fixture(); row["attachments"][0]["parse_status"]="failed"
@@ -186,4 +237,5 @@ class DatabaseTests(unittest.TestCase):
         self.assertEqual(self.db.pending_notices(5),[])
 
 if __name__=="__main__":unittest.main()
+
 
